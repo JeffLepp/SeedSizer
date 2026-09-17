@@ -25,7 +25,7 @@ Check it works:
 | `sweep_test.py` | earlier threshold sweep, kept for reference |
 
 The start menu lets you choose one scan folder, build a multi-folder queue, or
-open the synthetic SeedSizer test screen. You can choose a shared CSV output
+open the SeedSizer test screen. You can choose a shared CSV output
 folder, and each queued folder can also get its own output folder. Custom output
 folders add a short folder tag to CSV filenames so separate folders named `ALL`
 do not overwrite each other.
@@ -33,10 +33,16 @@ do not overwrite each other.
 After a GUI scan finishes, SeedSizer opens a results table. Select a row and use
 `View Overlay` to inspect the diagnostic highlighting for that TIFF. The
 synthetic test screen shows that highlighting directly over the preview after
-`Run SeedSizer Test`, with a toggle to compare raw and highlighted views. Green
+`Run Synthetic Test`, with a toggle to compare raw and highlighted views. Green
 means accepted single seed, yellow means a counted clump with the estimated seed
 count, and red means a thresholded object that was rejected. Real-scan overlays
 are generated only when requested, and can be saved from the overlay window.
+The test screen also has `Choose & Analyze Your Scan...`: select one TIFF, BMP,
+PNG, or JPEG to see its count and detection overlay before starting a folder
+run. This preview does not change the source image or write a CSV or overlay
+file. Use the mouse wheel or `+` / `-` controls to zoom, drag the image or use
+the scrollbars to move around it, and use `Fit` or `100%` to reset the scale.
+The raw/overlay toggle keeps the same zoomed location for direct comparison.
 
 The start menu also has calibration options. Automatic mode reads image DPI
 metadata when it looks reliable and falls back to the selected DPI when it does

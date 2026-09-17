@@ -48,7 +48,8 @@ OUT = os.path.join(HERE, "SynthScans")
 # Real camelina on this scanner is DARK. Drawing it beige makes every method
 # look good and hides the case that actually breaks them.
 SEED_AREA_MM2 = 1.45          # healthy camelina; matches the four good scans
-SEED_AREA_CV = 0.28
+SEED_AREA_CV = 0.2855787     # preserves the calibrated preset distribution (log sigma 0.28)
+GUI_SEED_AREA_CV = 0.10      # gentler default for interactive tester controls
 SEED_ASPECT = (1.25, 1.9)     # major/minor
 HEALTHY_GRAY, STRESSED_GRAY = (86, 132), (48, 72)
 
@@ -166,6 +167,12 @@ def _axes(rng, area_mm2, cv, aspect):
     return b * ar, b, rng.uniform(0, np.pi)
 
 
+def _lognormal_sigma_from_cv(cv):
+    """Convert an area coefficient of variation to lognormal sigma."""
+    cv = max(0.0, float(cv))
+    return float(np.sqrt(np.log1p(cv * cv)))
+
+
 def _box(shape, mask, cy, cx):
     r = mask.shape[0] // 2
     y0, x0 = cy - r, cx - r
@@ -241,13 +248,22 @@ def _to_rgb(scene, rng):
 def generate(preset, rng, bed=BED, params=None):
     """Draw one scan. Returns (uint8 RGB image, truth dict).
 
-    params overrides the preset table with an explicit 7-tuple, which is how
-    `batch` draws randomised scans without inventing preset names."""
+    params overrides the preset table with an explicit tuple, which is how
+    `batch` and the GUIs draw custom scans without inventing preset names. The
+    optional eighth value is the seed-area coefficient of variation; legacy
+    seven-value tuples continue to use SEED_AREA_CV."""
     if params is None:
         if preset not in PRESETS:
             raise KeyError(f"unknown preset {preset!r}; have {sorted(PRESETS)}")
         params = PRESETS[preset]
-    n, frac, csize, band, n_dust, scale, gray = params
+    if len(params) == 7:
+        n, frac, csize, band, n_dust, scale, gray = params
+        seed_area_cv = SEED_AREA_CV
+    elif len(params) == 8:
+        n, frac, csize, band, n_dust, scale, gray, seed_area_cv = params
+    else:
+        raise ValueError(f"synthetic parameters need 7 or 8 values, got {len(params)}")
+    seed_area_cv = max(0.0, float(seed_area_cv))
     H, W = bed
 
     img = np.empty((H, W), np.float32)
@@ -263,7 +279,11 @@ def generate(preset, rng, bed=BED, params=None):
 
     n_cluster = int(round(n * frac))
     areas, placed, touching = [], 0, 0
-    seed_kw = dict(area_mm2=SEED_AREA_MM2 * scale, cv=SEED_AREA_CV, aspect=SEED_ASPECT)
+    seed_kw = dict(
+        area_mm2=SEED_AREA_MM2 * scale,
+        cv=_lognormal_sigma_from_cv(seed_area_cv),
+        aspect=SEED_ASPECT,
+    )
 
     attempts = 0
     while placed < n_cluster and attempts < 40 * n:
@@ -366,7 +386,8 @@ def generate(preset, rng, bed=BED, params=None):
     union = float(occ.sum()) / PP_SQMM
     total = float(np.sum(areas))
     truth = {"preset": preset, "bed": f"{W}x{H}", "n_seeds": placed, "n_touching": touching,
-             "n_dust": n_dust, "mean_area_mm2": round(float(np.mean(areas)), 4),
+             "n_dust": n_dust, "seed_variation_pct": round(100.0 * seed_area_cv, 1),
+             "mean_area_mm2": round(float(np.mean(areas)), 4),
              "total_area_mm2": round(total, 3),
              "overlap_pct": round(100 * (1 - union / total), 2),
              "fill_pct": round(100 * float(occ.mean()), 3)}
@@ -374,6 +395,7 @@ def generate(preset, rng, bed=BED, params=None):
 
 
 TRUTH_COLS = ["file", "preset", "bed", "n_seeds", "n_touching", "n_dust",
+              "seed_variation_pct",
               "mean_area_mm2", "total_area_mm2", "overlap_pct", "fill_pct"]
 
 
@@ -649,7 +671,8 @@ def _gui_write_truth(row):
     path = os.path.join(OUT, "gui_truth.csv")
     cols = [
         "file", "preset", "bed", "n_seeds", "requested_seeds", "n_touching",
-        "touching_pct", "n_dust", "seed_brightness", "seed_scale", "band_amp",
+        "touching_pct", "n_dust", "seed_brightness", "seed_scale",
+        "seed_variation_pct", "band_amp",
         "max_cluster_size", "mean_area_mm2", "total_area_mm2", "overlap_pct",
         "fill_pct", "measured_count", "count_error_pct", "processing_note",
     ]
@@ -704,6 +727,7 @@ def gui():
     cluster_var = tk.IntVar(value=8)
     bright_var = tk.DoubleVar(value=70)
     scale_var = tk.DoubleVar(value=1.0)
+    variation_var = tk.DoubleVar(value=100.0 * GUI_SEED_AREA_CV)
     dust_var = tk.IntVar(value=160)
     band_var = tk.DoubleVar(value=2.5)
     random_var = tk.IntVar(value=7)
@@ -747,6 +771,12 @@ def gui():
     row += 1
     add_labeled(row, "Seed size scale", tk.Spinbox(
         controls, from_=0.35, to=1.6, increment=0.05, textvariable=scale_var, width=10))
+
+    row += 1
+    add_labeled(row, "Seed size variation", ttk.Scale(
+        controls, from_=0, to=100, variable=variation_var, orient="horizontal"))
+    variation_label = ttk.Label(controls, text="")
+    variation_label.grid(row=row, column=2, sticky="e", padx=(6, 0))
 
     row += 1
     add_labeled(row, "Dust/chaff objects", tk.Spinbox(
@@ -799,10 +829,11 @@ def gui():
 
     def update_slider_labels(*_):
         touch_label.config(text=f"{int(touch_var.get())}%")
+        variation_label.config(text=f"{int(variation_var.get())}%")
         lo, hi = _gui_seed_gray(bright_var.get())
         bright_label.config(text=f"{int(lo)}-{int(hi)}")
 
-    for var in (touch_var, bright_var):
+    for var in (touch_var, bright_var, variation_var):
         var.trace_add("write", update_slider_labels)
     update_slider_labels()
 
@@ -836,7 +867,8 @@ def gui():
         n_dust = max(0, int(dust_var.get()))
         scale = max(0.05, float(scale_var.get()))
         gray = _gui_seed_gray(bright_var.get())
-        return n, frac, csize, band, n_dust, scale, gray
+        seed_area_cv = float(np.clip(variation_var.get(), 0, 100)) / 100.0
+        return n, frac, csize, band, n_dust, scale, gray, seed_area_cv
 
     def apply_preset(_event=None):
         name = preset_var.get()
@@ -880,6 +912,7 @@ def gui():
             f"Dust/chaff objects: {truth['n_dust']}",
             f"Seed brightness: {controls_row['seed_brightness']}",
             f"Seed size scale: {controls_row['seed_scale']}",
+            f"Seed size variation: {controls_row['seed_variation_pct']:.0f}%",
             f"Scanner banding: {controls_row['band_amp']}",
         ]
         if truth["n_seeds"] != controls_row["requested_seeds"]:
@@ -931,6 +964,7 @@ def gui():
             "touching_pct": int(touch_var.get()),
             "seed_brightness": f"{int(params[6][0])}-{int(params[6][1])}",
             "seed_scale": float(params[5]),
+            "seed_variation_pct": 100.0 * float(params[7]),
             "band_amp": float(params[3]),
             "max_cluster_size": int(cluster_var.get()),
         }

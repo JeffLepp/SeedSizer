@@ -76,6 +76,8 @@ MAX_DPI_AXIS_MISMATCH = 0.02
 METADATA_DPI_WARNING = 0.02
 
 OVERLAY_MAX_SIDE = 1800
+TESTER_PREVIEW_MAX_SIDE = 3200
+TESTER_MAX_RENDER_SIDE = 4096
 OVERLAY_COLORS = {
     "single": (46, 204, 113, 110),
     "clump": (255, 193, 7, 135),
@@ -709,6 +711,12 @@ def _boundary_mask(mask):
     return mask ^ eroded
 
 
+def _make_raw_preview_image(diagnostics, max_side=OVERLAY_MAX_SIDE):
+    preview = Image.fromarray(_scale_to_uint8(diagnostics["grayscale"])).convert("RGB")
+    preview.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return preview
+
+
 def _make_overlay_image(diagnostics, max_side=OVERLAY_MAX_SIDE):
     grayscale = diagnostics["grayscale"]
     labeled_image = diagnostics["labeled"]
@@ -731,9 +739,8 @@ def _make_overlay_image(diagnostics, max_side=OVERLAY_MAX_SIDE):
         if np.any(mask):
             boundary[_boundary_mask(mask)] = value
 
-    bg = Image.fromarray(_scale_to_uint8(grayscale)).convert("RGB")
-    original_size = bg.size
-    bg.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    original_size = (grayscale.shape[1], grayscale.shape[0])
+    bg = _make_raw_preview_image(diagnostics, max_side=max_side)
     display_size = bg.size
 
     category_img = Image.fromarray(category).resize(display_size, Image.Resampling.NEAREST)
@@ -1545,13 +1552,23 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     shell.columnconfigure(1, weight=1)
     shell.rowconfigure(1, weight=1)
 
+    header = tk.Frame(shell, bg="#f4f7f5")
+    header.grid(row=0, column=0, columnspan=2, sticky="ew")
+    header.columnconfigure(0, weight=1)
+
     tk.Label(
-        shell,
-        text="Test SeedSizer With Synthetic Seeds",
+        header,
+        text="Test SeedSizer on Synthetic or Uploaded Scans",
         bg="#f4f7f5",
         fg="#24322e",
         font=("Segoe UI", 16, "bold"),
-    ).grid(row=0, column=0, columnspan=2, sticky="w")
+    ).grid(row=0, column=0, sticky="w")
+    upload_button = ttk.Button(
+        header,
+        text="Choose & Analyze Your Scan...",
+        style="TestPrimary.TButton",
+    )
+    upload_button.grid(row=0, column=1, sticky="e", padx=(16, 0))
 
     controls = tk.Frame(shell, bg="#f4f7f5", width=330)
     controls.grid(row=1, column=0, sticky="nsw", pady=(14, 0), padx=(0, 16))
@@ -1560,12 +1577,41 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     output = tk.Frame(shell, bg="#f4f7f5")
     output.grid(row=1, column=1, sticky="nsew", pady=(14, 0))
     output.columnconfigure(0, weight=1)
-    output.rowconfigure(0, weight=1)
+    output.rowconfigure(1, weight=1)
+
+    preview_toolbar = tk.Frame(output, bg="#e8efeb", highlightthickness=1, highlightbackground="#c9d6d0")
+    preview_toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+    preview_toolbar.columnconfigure(0, weight=1)
+    tk.Label(
+        preview_toolbar,
+        text="Mouse wheel: zoom  •  Click and drag: move",
+        bg="#e8efeb",
+        fg="#52615c",
+        font=("Segoe UI", 9),
+    ).grid(row=0, column=0, sticky="w", padx=10, pady=7)
+    zoom_out_button = ttk.Button(preview_toolbar, text="−", width=3, state=tk.DISABLED)
+    zoom_out_button.grid(row=0, column=1, padx=(6, 2), pady=4)
+    zoom_text = tk.StringVar(value="—")
+    tk.Label(
+        preview_toolbar,
+        textvariable=zoom_text,
+        width=7,
+        bg="#e8efeb",
+        fg="#2c3d37",
+        font=("Segoe UI", 9, "bold"),
+    ).grid(row=0, column=2, padx=2, pady=4)
+    zoom_in_button = ttk.Button(preview_toolbar, text="+", width=3, state=tk.DISABLED)
+    zoom_in_button.grid(row=0, column=3, padx=2, pady=4)
+    actual_size_button = ttk.Button(preview_toolbar, text="100%", width=7, state=tk.DISABLED)
+    actual_size_button.grid(row=0, column=4, padx=(8, 2), pady=4)
+    fit_button = ttk.Button(preview_toolbar, text="Fit", width=6, state=tk.DISABLED)
+    fit_button.grid(row=0, column=5, padx=(2, 6), pady=4)
 
     seed_count = tk.IntVar(value=120)
     clumped_pct = tk.DoubleVar(value=35)
     cluster_size = tk.IntVar(value=8)
     seed_scale = tk.DoubleVar(value=1.0)
+    seed_variation = tk.DoubleVar(value=10.0)
     brightness = tk.DoubleVar(value=70)
     dust_count = tk.IntVar(value=120)
     banding = tk.DoubleVar(value=2.5)
@@ -1579,7 +1625,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         "overlay_image": None,
         "overlay_visible": False,
     }
-    busy_widgets = []
+    busy_widgets = [upload_button]
 
     def add_row(row, label, widget):
         tk.Label(
@@ -1611,6 +1657,12 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         controls, from_=0.35, to=1.8, increment=0.05, textvariable=seed_scale, width=9))
 
     row += 1
+    add_row(row, "Seed size variation", ttk.Scale(
+        controls, from_=0, to=100, variable=seed_variation, orient="horizontal"))
+    variation_label = tk.Label(controls, text="", bg="#f4f7f5", fg="#52615c", width=5)
+    variation_label.grid(row=row, column=2, sticky="e", padx=(6, 0))
+
+    row += 1
     add_row(row, "Seed visibility", ttk.Scale(
         controls, from_=0, to=100, variable=brightness, orient="horizontal"))
     brightness_label = tk.Label(controls, text="", bg="#f4f7f5", fg="#52615c", width=8)
@@ -1639,7 +1691,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     button_box.columnconfigure(1, weight=1)
 
     preview_button = ttk.Button(button_box, text="Generate Preview", style="TestPrimary.TButton")
-    run_button = ttk.Button(button_box, text="Run SeedSizer Test", style="TestPrimary.TButton")
+    run_button = ttk.Button(button_box, text="Run Synthetic Test", style="TestPrimary.TButton")
     overlay_button = ttk.Button(button_box, text="Show Detection Overlay", state=tk.DISABLED)
     preview_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
     run_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
@@ -1675,19 +1727,46 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     controls.rowconfigure(row, weight=1)
 
     preview_frame = tk.Frame(output, bg="#101820", highlightthickness=1, highlightbackground="#20343b")
-    preview_frame.grid(row=0, column=0, sticky="nsew")
+    preview_frame.grid(row=1, column=0, sticky="nsew")
     preview_frame.columnconfigure(0, weight=1)
     preview_frame.rowconfigure(0, weight=1)
 
-    preview_label = tk.Label(
+    preview_canvas = tk.Canvas(
         preview_frame,
-        text="Generate a preview to see synthetic seeds here.",
         bg="#101820",
-        fg="#c7d8d2",
-        font=("Segoe UI", 12),
-        anchor="center",
+        highlightthickness=0,
+        xscrollincrement=1,
+        yscrollincrement=1,
     )
-    preview_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+    horizontal_scroll = ttk.Scrollbar(preview_frame, orient="horizontal", command=preview_canvas.xview)
+    vertical_scroll = ttk.Scrollbar(preview_frame, orient="vertical", command=preview_canvas.yview)
+    preview_canvas.configure(
+        xscrollcommand=horizontal_scroll.set,
+        yscrollcommand=vertical_scroll.set,
+    )
+    preview_canvas.grid(row=0, column=0, sticky="nsew")
+    vertical_scroll.grid(row=0, column=1, sticky="ns")
+    horizontal_scroll.grid(row=1, column=0, sticky="ew")
+    preview_placeholder = preview_canvas.create_text(
+        0,
+        0,
+        text="Generate a synthetic preview or analyze one of your scans.",
+        fill="#c7d8d2",
+        font=("Segoe UI", 12),
+        justify="center",
+    )
+    zoom_widgets = (zoom_out_button, zoom_in_button, actual_size_button, fit_button)
+    view = {
+        "source": None,
+        "photo": None,
+        "item": None,
+        "scale": 1.0,
+        "offset_x": 0.0,
+        "offset_y": 0.0,
+        "fit_mode": True,
+        "rendering": False,
+        "resize_job": None,
+    }
 
     def set_results(text):
         results.config(state="normal")
@@ -1705,10 +1784,12 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
 
     def update_slider_labels(*_):
         clumped_label.config(text=f"{int(clumped_pct.get())}%")
+        variation_label.config(text=f"{int(seed_variation.get())}%")
         lo, hi = _synthetic_seed_gray(brightness.get())
         brightness_label.config(text=f"{int(lo)}-{int(hi)}")
 
     clumped_pct.trace_add("write", update_slider_labels)
+    seed_variation.trace_add("write", update_slider_labels)
     brightness.trace_add("write", update_slider_labels)
     update_slider_labels()
 
@@ -1727,25 +1808,162 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             max(0, int(dust_count.get())),
             scale,
             gray,
+            float(np.clip(seed_variation.get(), 0, 100)) / 100.0,
         )
 
-    def display_image(img):
-        pil = img.copy() if isinstance(img, Image.Image) else Image.fromarray(img)
-        pil.thumbnail((740, 690), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(pil)
-        preview_label.config(image=photo, text="")
-        preview_label.image = photo
-        last["photo"] = photo
+    def canvas_dimensions():
+        preview_canvas.update_idletasks()
+        return max(1, preview_canvas.winfo_width()), max(1, preview_canvas.winfo_height())
 
-    def show_raw_preview():
+    def source_point_at(widget_x, widget_y):
+        source = view["source"]
+        if source is None:
+            return 0.0, 0.0
+        canvas_x = preview_canvas.canvasx(widget_x)
+        canvas_y = preview_canvas.canvasy(widget_y)
+        scale = max(float(view["scale"]), 0.0001)
+        source_x = (canvas_x - float(view["offset_x"])) / scale
+        source_y = (canvas_y - float(view["offset_y"])) / scale
+        return (
+            float(np.clip(source_x, 0, source.width)),
+            float(np.clip(source_y, 0, source.height)),
+        )
+
+    def view_scale_limits():
+        source = view["source"]
+        if source is None:
+            return 0.05, 1.0, 1.0
+        canvas_width, canvas_height = canvas_dimensions()
+        usable_width = max(1, canvas_width - 24)
+        usable_height = max(1, canvas_height - 24)
+        fit_scale = min(usable_width / source.width, usable_height / source.height)
+        minimum_scale = max(0.01, min(1.0, fit_scale * 0.25))
+        render_limit = TESTER_MAX_RENDER_SIDE / max(source.width, source.height)
+        maximum_scale = max(fit_scale, min(4.0, render_limit))
+        return minimum_scale, maximum_scale, fit_scale
+
+    def render_view(scale, anchor_source=None, anchor_widget=None):
+        source = view["source"]
+        if source is None or view["rendering"]:
+            return
+
+        view["rendering"] = True
+        try:
+            canvas_width, canvas_height = canvas_dimensions()
+            if anchor_widget is None:
+                anchor_widget = (canvas_width / 2.0, canvas_height / 2.0)
+            if anchor_source is None:
+                anchor_source = source_point_at(*anchor_widget)
+
+            minimum_scale, maximum_scale, _fit_scale = view_scale_limits()
+            scale = float(np.clip(scale, minimum_scale, maximum_scale))
+            image_width = max(1, int(round(source.width * scale)))
+            image_height = max(1, int(round(source.height * scale)))
+            if (image_width, image_height) == source.size:
+                rendered = source
+            else:
+                rendered = source.resize((image_width, image_height), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(rendered)
+
+            scroll_width = max(canvas_width, image_width)
+            scroll_height = max(canvas_height, image_height)
+            offset_x = max(0.0, (canvas_width - image_width) / 2.0)
+            offset_y = max(0.0, (canvas_height - image_height) / 2.0)
+            if view["item"] is None:
+                view["item"] = preview_canvas.create_image(offset_x, offset_y, anchor="nw", image=photo)
+            else:
+                preview_canvas.coords(view["item"], offset_x, offset_y)
+                preview_canvas.itemconfigure(view["item"], image=photo, state="normal")
+
+            view["photo"] = photo
+            view["scale"] = scale
+            view["offset_x"] = offset_x
+            view["offset_y"] = offset_y
+            last["photo"] = photo
+            preview_canvas.itemconfigure(preview_placeholder, state="hidden")
+            preview_canvas.configure(scrollregion=(0, 0, scroll_width, scroll_height))
+
+            target_x = offset_x + anchor_source[0] * scale
+            target_y = offset_y + anchor_source[1] * scale
+            left = float(np.clip(target_x - anchor_widget[0], 0, max(0, scroll_width - canvas_width)))
+            top = float(np.clip(target_y - anchor_widget[1], 0, max(0, scroll_height - canvas_height)))
+            preview_canvas.xview_moveto(left / max(1, scroll_width))
+            preview_canvas.yview_moveto(top / max(1, scroll_height))
+            zoom_text.set(f"{scale * 100:.0f}%")
+            for widget in zoom_widgets:
+                widget.config(state=tk.NORMAL)
+        finally:
+            view["rendering"] = False
+
+    def fit_image():
+        source = view["source"]
+        if source is None:
+            return
+        canvas_width, canvas_height = canvas_dimensions()
+        _minimum_scale, _maximum_scale, fit_scale = view_scale_limits()
+        view["fit_mode"] = True
+        render_view(
+            fit_scale,
+            anchor_source=(source.width / 2.0, source.height / 2.0),
+            anchor_widget=(canvas_width / 2.0, canvas_height / 2.0),
+        )
+
+    def zoom_by(factor, widget_x=None, widget_y=None):
+        if view["source"] is None:
+            return
+        canvas_width, canvas_height = canvas_dimensions()
+        if widget_x is None or widget_y is None:
+            widget_x, widget_y = canvas_width / 2.0, canvas_height / 2.0
+        anchor_source = source_point_at(widget_x, widget_y)
+        view["fit_mode"] = False
+        render_view(
+            float(view["scale"]) * factor,
+            anchor_source=anchor_source,
+            anchor_widget=(widget_x, widget_y),
+        )
+
+    def show_actual_size():
+        if view["source"] is None:
+            return
+        view["fit_mode"] = False
+        render_view(1.0)
+
+    def display_image(img, reset_view=True):
+        pil = img.copy() if isinstance(img, Image.Image) else Image.fromarray(img)
+        if pil.mode != "RGB":
+            pil = pil.convert("RGB")
+        pil.thumbnail((TESTER_PREVIEW_MAX_SIDE, TESTER_PREVIEW_MAX_SIDE), Image.Resampling.LANCZOS)
+
+        old_source = view["source"]
+        if not reset_view and old_source is not None:
+            canvas_width, canvas_height = canvas_dimensions()
+            anchor_widget = (canvas_width / 2.0, canvas_height / 2.0)
+            old_x, old_y = source_point_at(*anchor_widget)
+            relative_x = old_x / max(1, old_source.width)
+            relative_y = old_y / max(1, old_source.height)
+            old_scale = float(view["scale"])
+            new_scale = old_scale * old_source.width / max(1, pil.width)
+            anchor_source = (relative_x * pil.width, relative_y * pil.height)
+            keep_fit_mode = bool(view["fit_mode"])
+            view["source"] = pil
+            view["fit_mode"] = keep_fit_mode
+            if keep_fit_mode:
+                fit_image()
+            else:
+                render_view(new_scale, anchor_source=anchor_source, anchor_widget=anchor_widget)
+        else:
+            view["source"] = pil
+            fit_image()
+
+    def show_raw_preview(reset_view=False):
         if last["raw_image"] is not None:
-            display_image(last["raw_image"])
+            display_image(last["raw_image"], reset_view=reset_view)
             last["overlay_visible"] = False
             overlay_button.config(text="Show Detection Overlay")
 
-    def show_detection_overlay():
+    def show_detection_overlay(reset_view=False):
         if last["overlay_image"] is not None:
-            display_image(last["overlay_image"])
+            display_image(last["overlay_image"], reset_view=reset_view)
             last["overlay_visible"] = True
             overlay_button.config(text="Hide Detection Overlay")
 
@@ -1754,6 +1972,51 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             show_raw_preview()
         else:
             show_detection_overlay()
+
+    def mouse_wheel_zoom(event):
+        direction = event.delta if getattr(event, "delta", 0) else (1 if event.num == 4 else -1)
+        zoom_by(1.22 if direction > 0 else 1 / 1.22, event.x, event.y)
+        return "break"
+
+    def start_pan(event):
+        preview_canvas.focus_set()
+        preview_canvas.scan_mark(event.x, event.y)
+        preview_canvas.config(cursor="fleur")
+
+    def drag_pan(event):
+        preview_canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def end_pan(_event):
+        preview_canvas.config(cursor="")
+
+    def canvas_resized(_event):
+        canvas_width, canvas_height = canvas_dimensions()
+        preview_canvas.coords(preview_placeholder, canvas_width / 2.0, canvas_height / 2.0)
+        if view["source"] is None or view["rendering"]:
+            return
+        if view["resize_job"] is not None:
+            test_win.after_cancel(view["resize_job"])
+
+        def redraw_after_resize():
+            view["resize_job"] = None
+            if view["fit_mode"]:
+                fit_image()
+            else:
+                render_view(float(view["scale"]))
+
+        view["resize_job"] = test_win.after(120, redraw_after_resize)
+
+    zoom_out_button.config(command=lambda: zoom_by(1 / 1.25))
+    zoom_in_button.config(command=lambda: zoom_by(1.25))
+    actual_size_button.config(command=show_actual_size)
+    fit_button.config(command=fit_image)
+    preview_canvas.bind("<MouseWheel>", mouse_wheel_zoom)
+    preview_canvas.bind("<Button-4>", mouse_wheel_zoom)
+    preview_canvas.bind("<Button-5>", mouse_wheel_zoom)
+    preview_canvas.bind("<ButtonPress-1>", start_pan)
+    preview_canvas.bind("<B1-Motion>", drag_pan)
+    preview_canvas.bind("<ButtonRelease-1>", end_pan)
+    preview_canvas.bind("<Configure>", canvas_resized)
 
     def output_path():
         out_dir = Path(__file__).resolve().parent / "SynthScans"
@@ -1774,6 +2037,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             f"Clumped/touching seeds: {touching} ({int(clumped_pct.get())}% requested)",
             f"Seed footprint overlap: {overlap:+.2f}% ({'pass' if abs(overlap) < 5 else 'inspect'})",
             f"Truth mean area: {truth['mean_area_mm2']:.3f} mm^2",
+            f"Seed size variation: {truth['seed_variation_pct']:.0f}%",
             f"Dust/chaff objects: {truth['n_dust']}",
             f"Canvas: {truth['bed']}",
         ]
@@ -1803,6 +2067,31 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
                 lines.append(f"Processing note: {measured['ProcessingNote']}")
         if path is not None:
             lines.extend(["", f"Generated file: {path}"])
+        return "\n".join(lines)
+
+    def format_uploaded_results(measured, path):
+        lines = [
+            "Uploaded scan preview",
+            f"File: {path.name}",
+            "",
+            "SeedSizer output",
+            f"Detected count: {int(measured['sscount'])}",
+            f"Average single-seed area: {_format_number(measured['AvgSizeOfOneSeed'])} mm^2",
+            f"Accepted objects: {measured['AcceptedObjectCount']}",
+            f"Rejected objects: {measured['RejectedObjectCount']}",
+            f"Raw threshold objects: {measured['RawObjectCount']}",
+            f"Clump counting: {measured.get('ClumpMode', clump_mode)}",
+            f"Calibration DPI: {_format_number(measured['CalibrationPPI'], 1)}",
+        ]
+        if measured["CalibrationNote"]:
+            lines.append(f"Calibration note: {measured['CalibrationNote']}")
+        if measured["ProcessingNote"]:
+            lines.append(f"Processing note: {measured['ProcessingNote']}")
+        lines.extend([
+            "",
+            "Preview only — no CSV or other output files were written.",
+            f"Source file: {path}",
+        ])
         return "\n".join(lines)
 
     def run_test(analyze):
@@ -1837,6 +2126,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
                         overlay, measured = CreateOverlay(
                             saved_path,
                             calibration=calibration,
+                            max_side=TESTER_PREVIEW_MAX_SIDE,
                             clump_mode=clump_mode,
                         )
                 test_win.after(0, lambda: done(img, truth, measured, saved_path, overlay, None))
@@ -1853,7 +2143,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             last["overlay_image"] = overlay
             last["overlay_visible"] = False
             if overlay is not None:
-                show_detection_overlay()
+                show_detection_overlay(reset_view=True)
             else:
                 display_image(img)
             set_results(format_results(truth, measured, saved_path))
@@ -1863,11 +2153,73 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def choose_and_analyze_scan():
+        filename = filedialog.askopenfilename(
+            parent=test_win,
+            title="Choose a seed scan to test",
+            filetypes=[
+                ("Seed scan images", ("*.tif", "*.tiff", "*.bmp", "*.png", "*.jpg", "*.jpeg")),
+                ("TIFF images", ("*.tif", "*.tiff")),
+                ("All files", "*.*"),
+            ],
+        )
+        if not filename:
+            return
+
+        scan_path = Path(filename)
+        set_busy(True)
+        overlay_button.config(state=tk.DISABLED, text="Show Detection Overlay")
+        last["scan_path"] = scan_path
+        last["raw_image"] = None
+        last["overlay_image"] = None
+        last["overlay_visible"] = False
+        status.set(f"Analyzing {scan_path.name}...")
+        set_results(f"Analyzing {scan_path.name}. Large scans may take a moment...")
+
+        def worker():
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    measured, diagnostics = _analyze_scan(
+                        scan_path,
+                        calibration=calibration,
+                        include_diagnostics=True,
+                        clump_mode=clump_mode,
+                    )
+                raw_preview = _make_raw_preview_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+                overlay = _make_overlay_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+                test_win.after(
+                    0,
+                    lambda: done(raw_preview, overlay, measured, None),
+                )
+            except Exception as exc:
+                test_win.after(0, lambda exc=exc: done(None, None, None, exc))
+
+        def done(raw_preview, overlay, measured, err):
+            set_busy(False)
+            if err is not None:
+                status.set("Scan test failed")
+                set_results(f"Could not analyze {scan_path.name}.")
+                messagebox.showerror("Test SeedSizer", str(err), parent=test_win)
+                return
+            last["raw_image"] = raw_preview
+            last["overlay_image"] = overlay
+            last["overlay_visible"] = False
+            show_detection_overlay(reset_view=True)
+            set_results(format_uploaded_results(measured, scan_path))
+            overlay_button.config(state=tk.NORMAL)
+            status.set(f"Preview complete — {int(measured['sscount'])} estimated seeds detected")
+
+        threading.Thread(target=worker, daemon=True).start()
+
     preview_button.config(command=lambda: run_test(False))
     run_button.config(command=lambda: run_test(True))
+    upload_button.config(command=choose_and_analyze_scan)
     overlay_button.config(command=toggle_detection_overlay)
 
-    set_results("No synthetic scan has been generated yet.")
+    set_results(
+        "Generate a synthetic scan with known truth, or choose one of your own scans "
+        "to count it and inspect the detection overlay. Uploaded scans are previewed only."
+    )
     test_win.grab_set()
 
 
@@ -1912,7 +2264,7 @@ def _run_start_menu_gui(root):
 
     tk.Label(
         panel,
-        text="Single-folder analysis writes one CSV for one scan folder. Multi-folder queue batches several folders. Test SeedSizer generates known synthetic seeds and compares truth to detection.",
+        text="Single-folder analysis writes one CSV for one scan folder. Multi-folder queue batches several folders. Test SeedSizer can compare synthetic truth or preview the count and overlay for one of your own scans without writing output.",
         bg="#f4f7f5",
         fg="#52615c",
         font=("Segoe UI", 10),
