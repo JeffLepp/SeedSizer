@@ -23,6 +23,7 @@ import re
 import sys
 import os
 import gc
+import queue
 import threading
 import time
 
@@ -103,7 +104,22 @@ def _as_grayscale_float(raw_image):
     if raw_image.ndim == 2:
         return raw_image.astype(np.float32)
 
-    return np.mean(raw_image[:, :, :3], axis=2).astype(np.float32)
+    if raw_image.ndim == 3:
+        channels_last = raw_image.shape[2]
+        if channels_last in (3, 4):                     # RGB / RGBA: average colour, drop alpha
+            return np.mean(raw_image[:, :, :3], axis=2).astype(np.float32)
+        if channels_last == 2:                          # gray + alpha: the gray channel only
+            return raw_image[:, :, 0].astype(np.float32)
+        if channels_last == 1:
+            return raw_image[:, :, 0].astype(np.float32)
+        if raw_image.shape[0] in (3, 4) and channels_last > 4:   # planar (C, H, W)
+            return np.mean(raw_image[:3], axis=0).astype(np.float32)
+
+    # Multi-page stacks and other layouts used to be averaged over the wrong
+    # axis without any warning; refuse them so the error is visible.
+    raise ValueError(
+        f"Unsupported image layout {raw_image.shape}; expected one grayscale or RGB page."
+    )
 
 
 def _quality_note(parts):
@@ -240,6 +256,9 @@ def _resolution_unit_to_inches(unit):
 
 
 def _read_metadata_dpi(path):
+    """Return (x_dpi, y_dpi, source, error). error is a short message when the
+    metadata could not be read at all, so the calibration note can say so."""
+    errors = []
     suffix = path.suffix.lower()
     if suffix in {".tif", ".tiff"}:
         try:
@@ -249,9 +268,9 @@ def _read_metadata_dpi(path):
                 y = _ratio_to_float(tags["YResolution"].value if "YResolution" in tags else None)
                 unit = _resolution_unit_to_inches(tags["ResolutionUnit"].value if "ResolutionUnit" in tags else None)
                 if x and y and unit:
-                    return x * unit, y * unit, "TIFF metadata"
-        except Exception:
-            pass
+                    return x * unit, y * unit, "TIFF metadata", None
+        except Exception as exc:
+            errors.append(f"TIFF tags unreadable ({type(exc).__name__})")
 
     try:
         with Image.open(path) as img:
@@ -260,11 +279,11 @@ def _read_metadata_dpi(path):
                 x = _ratio_to_float(dpi[0])
                 y = _ratio_to_float(dpi[1])
                 if x and y:
-                    return x, y, "image metadata"
-    except Exception:
-        pass
+                    return x, y, "image metadata", None
+    except Exception as exc:
+        errors.append(f"image header unreadable ({type(exc).__name__})")
 
-    return None, None, None
+    return None, None, None, "; ".join(errors) or None
 
 
 def _format_dpi(value):
@@ -274,13 +293,18 @@ def _format_dpi(value):
 def _calibration_from_settings(path, calibration=None):
     calibration = calibration or {}
     mode = calibration.get("mode", "auto")
+    notes = []
     default_dpi = float(calibration.get("default_dpi", PPI) or PPI)
+    if not (MIN_PLAUSIBLE_DPI <= default_dpi <= MAX_PLAUSIBLE_DPI):
+        notes.append(f"Default DPI {_format_dpi(default_dpi)} looks implausible; using {_format_dpi(PPI)}.")
+        default_dpi = float(PPI)
     manual_dpi = float(calibration.get("manual_dpi", default_dpi) or default_dpi)
     ppi = default_dpi
     mode_label = mode
-    notes = []
 
-    metadata_x, metadata_y, metadata_source = _read_metadata_dpi(path)
+    metadata_x, metadata_y, metadata_source, metadata_error = _read_metadata_dpi(path)
+    if metadata_error:
+        notes.append(f"Could not read image DPI metadata: {metadata_error}.")
     metadata_valid = False
     metadata_ppi = None
     if metadata_x and metadata_y:
@@ -290,15 +314,16 @@ def _calibration_from_settings(path, calibration=None):
             MIN_PLAUSIBLE_DPI <= metadata_ppi <= MAX_PLAUSIBLE_DPI
             and axis_mismatch <= MAX_DPI_AXIS_MISMATCH
         )
+        # Say only that the metadata was ignored; which DPI is used instead
+        # depends on the mode and is reported below.
         if axis_mismatch > MAX_DPI_AXIS_MISMATCH:
             notes.append(
                 f"Image DPI axes disagree ({_format_dpi(metadata_x)} x {_format_dpi(metadata_y)});"
-                f" using {_format_dpi(default_dpi)} DPI default."
+                " metadata ignored."
             )
         elif not (MIN_PLAUSIBLE_DPI <= metadata_ppi <= MAX_PLAUSIBLE_DPI):
             notes.append(
-                f"Image DPI metadata looks implausible ({_format_dpi(metadata_ppi)});"
-                f" using {_format_dpi(default_dpi)} DPI default."
+                f"Image DPI metadata looks implausible ({_format_dpi(metadata_ppi)}); metadata ignored."
             )
 
     if mode == "manual":
@@ -332,7 +357,9 @@ def _calibration_from_settings(path, calibration=None):
                     f"Using {metadata_source} DPI {_format_dpi(ppi)} instead of"
                     f" default {_format_dpi(default_dpi)}."
                 )
-        elif not notes:
+        elif notes:
+            notes.append(f"Using {_format_dpi(default_dpi)} DPI default.")
+        else:
             notes.append(
                 f"No reliable image DPI metadata found; using {_format_dpi(default_dpi)} DPI default."
             )
@@ -356,7 +383,23 @@ def _calibration_columns(calibration_info):
     }
 
 
-def _empty_result(path, processing_note, raw_object_count, rejected_object_count=None, calibration_info=None):
+def _threshold_columns(threshold_info, clump_mode):
+    """Threshold/clump-mode columns, shared by every result row so the CSV
+    columns never shift between empty and non-empty scans."""
+    threshold_info = threshold_info or {}
+    used_fallback = threshold_info.get("used_fallback")
+    return {
+        "ThresholdMethod": "" if used_fallback is None else ("fixed_fallback" if used_fallback else "otsu"),
+        "ThresholdValue": float(threshold_info["threshold"]) if "threshold" in threshold_info else "",
+        "ThresholdCategory": threshold_info.get("category", ""),
+        "ThresholdOtsuForeground": float(threshold_info["otsu_foreground"]) if "otsu_foreground" in threshold_info else "",
+        "ThresholdFallbackForeground": float(threshold_info["fallback_foreground"]) if "fallback_foreground" in threshold_info else "",
+        "ClumpMode": clump_mode or "",
+    }
+
+
+def _empty_result(path, processing_note, raw_object_count, rejected_object_count=None, calibration_info=None,
+                  threshold_info=None, clump_mode=None):
     if rejected_object_count is None:
         rejected_object_count = raw_object_count
     calibration_info = calibration_info or _calibration_from_settings(path)
@@ -385,6 +428,7 @@ def _empty_result(path, processing_note, raw_object_count, rejected_object_count
         "AcceptedObjectCount": 0,
         "RejectedObjectCount": int(rejected_object_count),
         "ReferenceSeedArea": "",
+        **_threshold_columns(threshold_info, clump_mode),
         **_calibration_columns(calibration_info),
     }
 
@@ -515,7 +559,7 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
 
     binary_image = grayscale_image > threshold_value
     binary_clean = remove_small_objects(binary_image, min_size=int(pp_sqmm * FILTER))
-    labeled_image = label(binary_clean)
+    labeled_image = label(binary_clean).astype(np.int32, copy=False)    # int64 -> int32 halves memory; far below 2**31 objects
 
 
     ### Image Analysis ###
@@ -540,7 +584,8 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
 
     if df.empty:
         result = _empty_result(path, _degenerate_prefix(threshold_info)
-                               + "No seed-like objects found after thresholding.", raw_object_count, 0, calibration_info)
+                               + "No seed-like objects found after thresholding.", raw_object_count, 0, calibration_info,
+                               threshold_info, clump_mode)
         diagnostics = _diagnostics_payload(
             path, grayscale_image, labeled_image, df_all, df, pd.DataFrame(),
             threshold_value, threshold_info, result,
@@ -556,7 +601,8 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
     if df.empty:
         result = _empty_result(path, _degenerate_prefix(threshold_info)
                                + "All detected objects had invalid shape measurements.", raw_object_count,
-                               calibration_info=calibration_info)
+                               calibration_info=calibration_info, threshold_info=threshold_info,
+                               clump_mode=clump_mode)
         diagnostics = _diagnostics_payload(
             path, grayscale_image, labeled_image, df_all, df, pd.DataFrame(),
             threshold_value, threshold_info, result,
@@ -671,12 +717,7 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
         "AcceptedObjectCount": int(len(df_filtered)),
         "RejectedObjectCount": int(raw_object_count - len(df_filtered)),
         "ReferenceSeedArea": float(reference_seed_area),
-        "ThresholdMethod": "fixed_fallback" if threshold_info["used_fallback"] else "otsu",
-        "ThresholdValue": float(threshold_value),
-        "ThresholdCategory": threshold_info["category"],
-        "ThresholdOtsuForeground": float(threshold_info["otsu_foreground"]),
-        "ThresholdFallbackForeground": float(threshold_info["fallback_foreground"]),
-        "ClumpMode": clump_mode,
+        **_threshold_columns(threshold_info, clump_mode),
         **_calibration_columns(calibration_info),
     }
     diagnostics = _diagnostics_payload(
@@ -859,7 +900,15 @@ def _create_progress_window(total_files, root=None):
         progress_bar.pack(pady=10)
         progress_bar["maximum"] = total_files
 
+        # Closing this window mid-run used to raise TclError on the next update and
+        # abort the folder with a partial CSV; and without a grab the start menu
+        # stayed clickable, so a second run could start inside this one.
+        progress_win.protocol("WM_DELETE_WINDOW", lambda: None)
         progress_win.update()
+        try:
+            progress_win.grab_set()
+        except tk.TclError:
+            pass
         return progress_win, label_status, label_file, progress_bar
     except tk.TclError as exc:
         print(f"Progress window unavailable ({exc}); continuing in console.", flush=True)
@@ -867,7 +916,8 @@ def _create_progress_window(total_files, root=None):
 
 
 def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None,
-          output_dir=None, reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+          output_dir=None, reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE,
+          should_cancel=None):
     folder_path = Path(folder)
     if not folder_path.is_dir():
         print(f"Selected folder does not exist: {folder_path}")
@@ -911,7 +961,49 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         return {"folder": folder_path, "output_csv": output_csv, "rows": []}
 
     result = []
+    try:
+        cancelled = _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
+                                 calibration, clump_mode, result, should_cancel)
+    except BaseException:
+        if progress and close_progress:
+            try:
+                progress[0].destroy()
+            except tk.TclError:
+                pass
+        raise
+
+    if cancelled:
+        if progress and close_progress:
+            progress[0].destroy()
+        return {"folder": folder_path, "output_csv": output_csv, "rows": result, "cancelled": True}
+
+    if progress_callback:
+        progress_callback(
+            "folder_done",
+            folder_path=folder_path,
+            output_csv=output_csv,
+            file_index=len(tif_files),
+            total_files=len(tif_files),
+        )
+    elif progress:
+        progress_win, label_status, label_file, progress_bar = progress
+        progress_bar["value"] = len(tif_files)
+        label_status.config(text=f"Complete - saved to {output_csv.name}")
+        label_file.config(text="")
+        progress_win.update()
+        if close_progress:
+            progress_win.destroy()
+
+    return {"folder": folder_path, "output_csv": output_csv, "rows": result}
+
+
+def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
+                 calibration, clump_mode, result, should_cancel=None):
+    """Process each file, appending to output_csv. Returns True if cancelled."""
     for i, tif_file in enumerate(tif_files):
+        if should_cancel is not None and should_cancel():
+            print(f"Cancelled before {tif_file.name}; {i} of {len(tif_files)} files written.", flush=True)
+            return True
 
         if progress_callback:
             progress_callback(
@@ -946,25 +1038,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
                 total_files=len(tif_files),
                 file_name=tif_file.name,
             )
-
-    if progress_callback:
-        progress_callback(
-            "folder_done",
-            folder_path=folder_path,
-            output_csv=output_csv,
-            file_index=len(tif_files),
-            total_files=len(tif_files),
-        )
-    elif progress:
-        progress_win, label_status, label_file, progress_bar = progress
-        progress_bar["value"] = len(tif_files)
-        label_status.config(text=f"Complete - saved to {output_csv.name}")
-        label_file.config(text="")
-        progress_win.update()
-        if close_progress:
-            progress_win.destroy()
-
-    return {"folder": folder_path, "output_csv": output_csv, "rows": result}
+    return False
 
 
 def CycleQueue(folders, root=None, output_dirs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
@@ -987,6 +1061,41 @@ def CycleQueue(folders, root=None, output_dirs=None, calibration=None, clump_mod
 def _short_note(text, limit=90):
     text = str(text or "")
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _run_in_background(widget, work, on_done, poll_ms=50):
+    """Run work() on a thread and hand its outcome to on_done(result, error) on
+    the Tk main thread.
+
+    Tk is not thread-safe, so the worker never touches a widget (not even
+    .after()); the main thread polls a queue instead. If the window is closed
+    before the work finishes, the result is dropped rather than drawn into
+    destroyed widgets.
+    """
+    outcome = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            outcome.put((work(), None))
+        except Exception as exc:
+            outcome.put((None, exc))
+
+    def poll():
+        try:
+            exists = bool(widget.winfo_exists())
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        try:
+            result, error = outcome.get_nowait()
+        except queue.Empty:
+            widget.after(poll_ms, poll)
+            return
+        on_done(result, error)
+
+    threading.Thread(target=run, daemon=True).start()
+    widget.after(poll_ms, poll)
 
 
 class _ZoomableOverlayView(tk.Frame):
@@ -1243,32 +1352,46 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
         if last["image"] is None:
             return
         folder = Path(default_dir) if default_dir else scan_path.parent / "overlays"
-        folder.mkdir(parents=True, exist_ok=True)
+        # Only suggest the overlays folder if it exists; don't create it until the
+        # user actually saves there.
+        initial_dir = folder if folder.is_dir() else scan_path.parent
         filename = filedialog.asksaveasfilename(
             parent=overlay_win,
             title="Save overlay image",
-            initialdir=str(folder),
+            initialdir=str(initial_dir),
             initialfile=f"{scan_path.stem}_overlay.png",
             defaultextension=".png",
             filetypes=[("PNG image", "*.png"), ("JPEG image", "*.jpg"), ("All files", "*.*")],
         )
-        if filename:
-            last["image"].save(filename)
-            status.set(f"Saved overlay to {filename}")
+        if not filename:
+            return
+        try:
+            Path(filename).parent.mkdir(parents=True, exist_ok=True)
+            image = last["image"]
+            if Path(filename).suffix.lower() in {".jpg", ".jpeg"} and image.mode != "RGB":
+                image = image.convert("RGB")
+            image.save(filename)
+        except (OSError, ValueError) as exc:
+            status.set("Overlay not saved")
+            messagebox.showerror("Save overlay", f"Could not save {filename}:\n\n{exc}", parent=overlay_win)
+            return
+        status.set(f"Saved overlay to {filename}")
 
     save_button.config(command=save_overlay)
 
-    def worker():
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                overlay, result = CreateOverlay(
-                    scan_path, calibration=calibration, max_side=TESTER_PREVIEW_MAX_SIDE, clump_mode=clump_mode,
-                )
-            overlay_win.after(0, lambda: display_overlay(overlay, result, None))
-        except Exception as exc:
-            overlay_win.after(0, lambda exc=exc: display_overlay(None, None, exc))
+    def build_overlay():
+        with contextlib.redirect_stdout(io.StringIO()):
+            return CreateOverlay(
+                scan_path, calibration=calibration, max_side=TESTER_PREVIEW_MAX_SIDE, clump_mode=clump_mode,
+            )
 
-    threading.Thread(target=worker, daemon=True).start()
+    def overlay_ready(outcome, err):
+        if err is not None:
+            display_overlay(None, None, err)
+        else:
+            display_overlay(outcome[0], outcome[1], None)
+
+    _run_in_background(overlay_win, build_overlay, overlay_ready)
 
 
 def _show_results_window(parent, rows, title="SeedSizer Results", output_csv=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
@@ -1452,14 +1575,29 @@ def _draw_start_logo(canvas):
 def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     folder = filedialog.askdirectory(title="Select folder containing .TIFF images")
     if folder:
-        summary = Cycle(
-            folder,
-            root,
-            close_progress=False,
-            output_dir=output_dir,
-            calibration=calibration,
-            clump_mode=clump_mode,
-        )
+        try:
+            summary = Cycle(
+                folder,
+                root,
+                close_progress=True,
+                output_dir=output_dir,
+                calibration=calibration,
+                clump_mode=clump_mode,
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "SeedSizer stopped",
+                f"Processing {Path(folder).name} stopped with an error:\n\n{exc}\n\n"
+                "Rows already written to the CSV were kept.",
+                parent=root,
+            )
+            return
+        if summary and not summary["rows"]:
+            messagebox.showinfo(
+                "No scans found",
+                f"No .tif or .tiff files were found in:\n{folder}",
+                parent=root,
+            )
         if summary and summary["rows"]:
             _show_results_window(
                 root,
@@ -1588,6 +1726,14 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     button_output.pack(side="left", padx=(8, 0))
     button_default_output.pack(side="left", padx=(8, 0))
     button_start.pack(side="right", padx=(0, 8))
+    button_cancel = tk.Button(button_frame, text="Cancel Queue", state=tk.DISABLED)
+    button_cancel.pack(side="right", padx=(0, 8))
+    cancel_requested = {"value": False}
+
+    def request_cancel():
+        cancel_requested["value"] = True
+        button_cancel.config(state=tk.DISABLED)
+        label_status.config(text="Cancelling after the current scan finishes...")
 
     def set_queue_controls(enabled):
         state = tk.NORMAL if enabled else tk.DISABLED
@@ -1599,14 +1745,19 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
 
     def start_queue():
         nonlocal is_running
-        if selected_folders:
-            is_running = True
-            set_queue_controls(False)
-            queue_win.protocol("WM_DELETE_WINDOW", lambda: None)
-            total_folders = len(selected_folders)
-            reserved_outputs = set()
-            queue_results = []
-
+        if not selected_folders:
+            return
+        is_running = True
+        cancel_requested["value"] = False
+        set_queue_controls(False)
+        button_cancel.config(state=tk.NORMAL)
+        queue_win.protocol("WM_DELETE_WINDOW", request_cancel)
+        total_folders = len(selected_folders)
+        reserved_outputs = set()
+        queue_results = []
+        failed = None
+        failed_name = ""
+        try:
             for folder_index, folder in enumerate(list(selected_folders)):
                 queue_states[folder_index] = "Running"
                 refresh_list()
@@ -1639,39 +1790,69 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
                         label_file.config(text=str(info.get("folder_path", "")))
                     queue_win.update()
 
-                summary = Cycle(
-                    folder,
-                    progress_callback=update_progress,
-                    output_dir=output_folders[folder_index],
-                    reserved_outputs=reserved_outputs,
-                    calibration=calibration,
-                    clump_mode=clump_mode,
-                )
+                try:
+                    summary = Cycle(
+                        folder,
+                        progress_callback=update_progress,
+                        output_dir=output_folders[folder_index],
+                        reserved_outputs=reserved_outputs,
+                        calibration=calibration,
+                        clump_mode=clump_mode,
+                        should_cancel=lambda: cancel_requested["value"],
+                    )
+                except Exception as exc:
+                    # Leave the controls usable again: an uncaught error here used to
+                    # strand the window disabled, uncloseable and holding the grab.
+                    failed = exc
+                    failed_name = folder.name
+                    queue_states[folder_index] = "Error"
+                    refresh_list()
+                    break
                 if summary:
                     queue_results.extend(summary["rows"])
+                if summary and summary.get("cancelled"):
+                    queue_states[folder_index] = "Cancelled"
+                    refresh_list()
+                    break
                 queue_states[folder_index] = final_state["value"]
                 refresh_list()
+        finally:
+            is_running = False
+            button_cancel.config(state=tk.DISABLED)
+            queue_win.protocol("WM_DELETE_WINDOW", queue_win.destroy)
+            set_queue_controls(True)
 
+        if failed is not None:
+            label_status.config(text="Queue stopped by an error")
+            label_file.config(text="")
+            messagebox.showerror(
+                "SeedSizer queue stopped",
+                f"Processing {failed_name} stopped with an error:\n\n{failed}\n\n"
+                "Rows already written to its CSV were kept; later folders were not run.",
+                parent=queue_win,
+            )
+        elif cancel_requested["value"]:
+            label_status.config(text="Queue cancelled; rows written so far were kept")
+            label_file.config(text="")
+        else:
             progress_bar["value"] = progress_bar["maximum"]
             label_status.config(text="Queue complete")
             label_file.config(text="")
-            is_running = False
-            queue_win.protocol("WM_DELETE_WINDOW", queue_win.destroy)
-            set_queue_controls(True)
-            if queue_results:
-                _show_results_window(
-                    queue_win,
-                    queue_results,
-                    title="SeedSizer Queue Results",
-                    calibration=calibration,
-                    clump_mode=clump_mode,
-                )
+        if queue_results:
+            _show_results_window(
+                queue_win,
+                queue_results,
+                title="SeedSizer Queue Results",
+                calibration=calibration,
+                clump_mode=clump_mode,
+            )
 
     def cancel_queue():
         if not is_running:
             queue_win.destroy()
 
     button_start.config(command=start_queue)
+    button_cancel.config(command=request_cancel)
 
     queue_win.protocol("WM_DELETE_WINDOW", cancel_queue)
     queue_win.grab_set()
@@ -1957,22 +2138,36 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     brightness.trace_add("write", update_slider_labels)
     update_slider_labels()
 
+    def in_range(label, variable, low, high):
+        """Read a control and reject values outside its Spinbox range.
+
+        Spinboxes accept any typed text, so without this a typo such as 60000
+        canvas pixels allocates many gigabytes and the OS kills the app.
+        """
+        try:
+            value = float(variable.get())
+        except (tk.TclError, ValueError):
+            raise ValueError(f"{label} must be a number.") from None
+        if not np.isfinite(value) or not (low <= value <= high):
+            raise ValueError(f"{label} must be between {low:g} and {high:g} (got {value:g}).")
+        return value
+
     def selected_params():
-        n = max(1, int(seed_count.get()))
-        frac = float(clumped_pct.get()) / 100.0
-        max_cluster = max(2, int(cluster_size.get()))
+        n = int(in_range("Number of seeds", seed_count, 1, 2500))
+        frac = in_range("Clumped seeds (%)", clumped_pct, 0, 100) / 100.0
+        max_cluster = int(in_range("Max cluster size", cluster_size, 2, 40))
         csize = (2, max_cluster) if frac > 0 else (0, 0)
-        scale = max(0.05, float(seed_scale.get()))
-        gray = _synthetic_seed_gray(brightness.get())
+        scale = in_range("Seed size scale", seed_scale, 0.35, 1.8)
+        gray = _synthetic_seed_gray(in_range("Seed visibility", brightness, 0, 100))
         return (
             n,
             frac,
             csize,
-            float(banding.get()),
-            max(0, int(dust_count.get())),
+            in_range("Scanner banding", banding, 0.0, 8.0),
+            int(in_range("Dust/chaff objects", dust_count, 0, 5000)),
             scale,
             gray,
-            float(np.clip(seed_variation.get(), 0, 100)) / 100.0,
+            in_range("Seed size variation", seed_variation, 0, 100) / 100.0,
         )
 
     def canvas_dimensions():
@@ -2182,11 +2377,13 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     preview_canvas.bind("<ButtonRelease-1>", end_pan)
     preview_canvas.bind("<Configure>", canvas_resized)
 
-    def output_path():
+    def output_path(n_seeds):
+        # Takes the seed count as an argument: this runs on the worker thread,
+        # which must not read Tk variables.
         out_dir = Path(__file__).resolve().parent / "SynthScans"
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        return out_dir / f"seedsizer_test_{stamp}_{int(seed_count.get())}seeds.png"
+        return out_dir / f"seedsizer_test_{stamp}_{int(n_seeds)}seeds.png"
 
     def format_results(truth, measured=None, path=None):
         requested = int(seed_count.get())
@@ -2261,8 +2458,8 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     def run_test(analyze):
         try:
             params = selected_params()
-            px = max(1200, int(bed_pixels.get()))
-            seed = int(random_seed.get())
+            px = int(in_range("Canvas pixels", bed_pixels, 1200, 6000))
+            seed = int(in_range("Random seed", random_seed, 0, 999999))
         except Exception as exc:
             messagebox.showerror("Invalid settings", str(exc))
             return
@@ -2274,28 +2471,35 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         last["overlay_visible"] = False
         status.set("Generating synthetic scan...")
 
+        if analyze:
+            status.set("Generating synthetic scan and running SeedSizer...")
+
         def worker():
-            try:
-                rng = np.random.default_rng(seed)
-                img, truth = synth_test.generate("seedsizer_test", rng, (px, px), params)
-                measured = None
-                saved_path = None
-                overlay = None
-                if analyze:
-                    saved_path = output_path()
-                    Image.fromarray(img).save(saved_path, dpi=(PPI, PPI))
-                    test_win.after(0, lambda: status.set("Running SeedSizer on the generated scan..."))
-                    test_win.after(0, lambda: status.set("Building detection overlay..."))
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        overlay, measured = CreateOverlay(
-                            saved_path,
-                            calibration=calibration,
-                            max_side=TESTER_PREVIEW_MAX_SIDE,
-                            clump_mode=clump_mode,
-                        )
-                test_win.after(0, lambda: done(img, truth, measured, saved_path, overlay, None))
-            except Exception as exc:
-                test_win.after(0, lambda exc=exc: done(None, None, None, None, None, exc))
+            rng = np.random.default_rng(seed)
+            img, truth = synth_test.generate("seedsizer_test", rng, (px, px), params)
+            measured = None
+            saved_path = None
+            overlay = None
+            if analyze:
+                saved_path = output_path(params[0])
+                Image.fromarray(img).save(saved_path, dpi=(PPI, PPI))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    # Synthetic scans are always drawn and tagged at PPI, so read
+                    # their DPI from the file (auto). The menu's manual DPI is for
+                    # real scans and would distort the comparison with truth.
+                    overlay, measured = CreateOverlay(
+                        saved_path,
+                        calibration=None,
+                        max_side=TESTER_PREVIEW_MAX_SIDE,
+                        clump_mode=clump_mode,
+                    )
+            return img, truth, measured, saved_path, overlay
+
+        def worker_done(outcome, err):
+            if err is not None:
+                done(None, None, None, None, None, err)
+            else:
+                done(*outcome, None)
 
         def done(img, truth, measured, saved_path, overlay, err):
             set_busy(False)
@@ -2315,7 +2519,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             overlay_button.config(state=tk.NORMAL if overlay is not None else tk.DISABLED)
             status.set("SeedSizer test complete" if measured is not None else "Preview generated")
 
-        threading.Thread(target=worker, daemon=True).start()
+        _run_in_background(test_win, worker, worker_done)
 
     def choose_and_analyze_scan():
         filename = filedialog.askopenfilename(
@@ -2341,22 +2545,22 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         set_results(f"Analyzing {scan_path.name}. Large scans may take a moment...")
 
         def worker():
-            try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    measured, diagnostics = _analyze_scan(
-                        scan_path,
-                        calibration=calibration,
-                        include_diagnostics=True,
-                        clump_mode=clump_mode,
-                    )
-                raw_preview = _make_raw_preview_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
-                overlay = _make_overlay_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
-                test_win.after(
-                    0,
-                    lambda: done(raw_preview, overlay, measured, None),
+            with contextlib.redirect_stdout(io.StringIO()):
+                measured, diagnostics = _analyze_scan(
+                    scan_path,
+                    calibration=calibration,
+                    include_diagnostics=True,
+                    clump_mode=clump_mode,
                 )
-            except Exception as exc:
-                test_win.after(0, lambda exc=exc: done(None, None, None, exc))
+            raw_preview = _make_raw_preview_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+            overlay = _make_overlay_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+            return raw_preview, overlay, measured
+
+        def worker_done(outcome, err):
+            if err is not None:
+                done(None, None, None, err)
+            else:
+                done(*outcome, None)
 
         def done(raw_preview, overlay, measured, err):
             set_busy(False)
@@ -2373,7 +2577,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             overlay_button.config(state=tk.NORMAL)
             status.set(f"Preview complete — {int(measured['sscount'])} estimated seeds detected")
 
-        threading.Thread(target=worker, daemon=True).start()
+        _run_in_background(test_win, worker, worker_done)
 
     preview_button.config(command=lambda: run_test(False))
     run_button.config(command=lambda: run_test(True))
@@ -2514,19 +2718,38 @@ def _run_start_menu_gui(root):
             dpi_box.grid_remove()
 
     def current_calibration():
-        mode_map = {
-            "Automatic": "auto",
-            "Manual": "manual",
-        }
-        try:
-            dpi_value = float(calibration_dpi.get())
-        except (tk.TclError, ValueError):
-            dpi_value = PPI
+        """Return the calibration settings, or None if the manual DPI is unusable.
+
+        A bad manual value must stop the run: silently substituting the 1200 DPI
+        default would mislabel every area in the CSV as a deliberate manual choice.
+        """
+        mode = {"Automatic": "auto", "Manual": "manual"}.get(calibration_mode.get(), "auto")
+        dpi_value = PPI
+        if mode == "manual":
+            try:
+                dpi_value = float(dpi_box.get())
+            except ValueError:
+                dpi_value = None
+            if dpi_value is None or not np.isfinite(dpi_value) or not (
+                MIN_PLAUSIBLE_DPI <= dpi_value <= MAX_PLAUSIBLE_DPI
+            ):
+                messagebox.showerror(
+                    "Invalid DPI",
+                    f"Manual DPI must be a number from {MIN_PLAUSIBLE_DPI} to {MAX_PLAUSIBLE_DPI}.\n"
+                    f"Got: {dpi_box.get()!r}",
+                    parent=root,
+                )
+                return None
         return {
-            "mode": mode_map.get(calibration_mode.get(), "auto"),
+            "mode": mode,
             "default_dpi": PPI,
             "manual_dpi": dpi_value,
         }
+
+    def with_calibration(launch):
+        calibration = current_calibration()
+        if calibration is not None:
+            launch(calibration)
 
     calibration_mode.trace_add("write", update_calibration_controls)
     update_calibration_controls()
@@ -2539,33 +2762,33 @@ def _run_start_menu_gui(root):
         buttons,
         text="Start Scanning",
         style="Start.TButton",
-        command=lambda: _run_single_folder_gui(
+        command=lambda: with_calibration(lambda calibration: _run_single_folder_gui(
             root,
             output_dir["path"],
-            current_calibration(),
+            calibration,
             DEFAULT_CLUMP_MODE,
-        ),
+        )),
     )
     queue_button = ttk.Button(
         buttons,
         text="Multi-Folder Queue",
         style="Start.TButton",
-        command=lambda: _run_folder_queue_gui(
+        command=lambda: with_calibration(lambda calibration: _run_folder_queue_gui(
             root,
             output_dir["path"],
-            current_calibration(),
+            calibration,
             DEFAULT_CLUMP_MODE,
-        ),
+        )),
     )
     test_button = ttk.Button(
         buttons,
         text="Test SeedSizer",
         style="Start.TButton",
-        command=lambda: _run_test_seedsizer_gui(
+        command=lambda: with_calibration(lambda calibration: _run_test_seedsizer_gui(
             root,
-            current_calibration(),
+            calibration,
             DEFAULT_CLUMP_MODE,
-        ),
+        )),
     )
     exit_button = ttk.Button(
         buttons,
