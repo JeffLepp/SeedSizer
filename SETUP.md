@@ -37,6 +37,9 @@ synthetic test screen shows that highlighting directly over the preview after
 means accepted single seed, yellow means a counted clump with the estimated seed
 count, and red means a thresholded object that was rejected. Real-scan overlays
 are generated only when requested, and can be saved from the overlay window.
+The results overlay window supports mouse-wheel zoom, click-and-drag panning,
+scrollbars, and `+`, `-`, `100%`, and `Fit` controls. Its preview keeps up to 3200
+pixels on the longest side; `100%` displays one preview pixel per screen pixel.
 The test screen also has `Choose & Analyze Your Scan...`: select one TIFF, BMP,
 PNG, or JPEG to see its count and detection overlay before starting a folder
 run. This preview does not change the source image or write a CSV or overlay

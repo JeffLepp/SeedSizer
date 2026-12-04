@@ -989,6 +989,184 @@ def _short_note(text, limit=90):
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
+class _ZoomableOverlayView(tk.Frame):
+    """Scrollable overlay preview; render only the visible part when zoomed in."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg="#101820", highlightthickness=1, highlightbackground="#20343b")
+        self.source = None
+        self.scale = 1.0
+        self.fit_mode = True
+        self.photo = None
+        self.offset = (0.0, 0.0)
+        self._redraw_job = None
+        self._rendering = False
+
+        toolbar = tk.Frame(self, bg="#e8efeb")
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        toolbar.columnconfigure(0, weight=1)
+        tk.Label(
+            toolbar, text="Mouse wheel: zoom  •  Click and drag: move",
+            bg="#e8efeb", fg="#52615c", font=("Segoe UI", 9),
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=7)
+        self.zoom_text = tk.StringVar(value="—")
+        self.zoom_out_button = ttk.Button(toolbar, text="−", width=3, command=lambda: self.zoom_by(1 / 1.25))
+        self.zoom_out_button.grid(row=0, column=1, padx=2)
+        tk.Label(toolbar, textvariable=self.zoom_text, width=7, bg="#e8efeb", fg="#2c3d37").grid(row=0, column=2)
+        self.zoom_in_button = ttk.Button(toolbar, text="+", width=3, command=lambda: self.zoom_by(1.25))
+        self.zoom_in_button.grid(row=0, column=3, padx=2)
+        self.actual_size_button = ttk.Button(toolbar, text="100%", width=7, command=self.actual_size)
+        self.actual_size_button.grid(row=0, column=4, padx=(8, 2))
+        self.fit_button = ttk.Button(toolbar, text="Fit", width=6, command=self.fit)
+        self.fit_button.grid(row=0, column=5, padx=(2, 6))
+        self.controls = (self.zoom_out_button, self.zoom_in_button, self.actual_size_button, self.fit_button)
+        for button in self.controls:
+            button.config(state=tk.DISABLED)
+
+        self.canvas = tk.Canvas(self, bg="#101820", highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
+        self.horizontal_scroll = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.vertical_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(xscrollcommand=self._xscrolled, yscrollcommand=self._yscrolled)
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.vertical_scroll.grid(row=1, column=1, sticky="ns")
+        self.horizontal_scroll.grid(row=2, column=0, sticky="ew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.placeholder = self.canvas.create_text(
+            0, 0, text="Building overlay...", fill="#c7d8d2", font=("Segoe UI", 12),
+        )
+        self.item = self.canvas.create_image(0, 0, anchor="nw")
+        self.canvas.bind("<MouseWheel>", self._mouse_wheel)
+        self.canvas.bind("<Button-4>", self._mouse_wheel)
+        self.canvas.bind("<Button-5>", self._mouse_wheel)
+        self.canvas.bind("<ButtonPress-1>", self._start_pan)
+        self.canvas.bind("<B1-Motion>", self._drag_pan)
+        self.canvas.bind("<ButtonRelease-1>", lambda _event: self.canvas.configure(cursor=""))
+        self.canvas.bind("<Configure>", self._resized)
+        self.bind("<Destroy>", self._destroyed)
+
+    def _dimensions(self):
+        return max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+
+    def source_point_at(self, x, y):
+        return ((self.canvas.canvasx(x) - self.offset[0]) / self.scale,
+                (self.canvas.canvasy(y) - self.offset[1]) / self.scale)
+
+    def set_image(self, image):
+        self.source = image
+        self.canvas.itemconfigure(self.placeholder, state="hidden")
+        for button in self.controls:
+            button.config(state=tk.NORMAL)
+        self.fit()
+
+    def show_error(self):
+        self.canvas.itemconfigure(self.placeholder, text="Could not build overlay.", state="normal")
+
+    def fit(self):
+        if self.source is None:
+            return
+        width, height = self._dimensions()
+        self.fit_mode = True
+        scale = min(max(1, width - 24) / self.source.width, max(1, height - 24) / self.source.height)
+        self._set_scale(scale, (self.source.width / 2, self.source.height / 2), (width / 2, height / 2))
+
+    def actual_size(self):
+        self._zoom_to(1.0)
+
+    def zoom_by(self, factor, x=None, y=None):
+        self._zoom_to(self.scale * factor, x, y)
+
+    def _zoom_to(self, scale, x=None, y=None):
+        if self.source is None:
+            return
+        width, height = self._dimensions()
+        if x is None or y is None:
+            x, y = width / 2, height / 2
+        self.fit_mode = False
+        self._set_scale(scale, self.source_point_at(x, y), (x, y))
+
+    def _set_scale(self, scale, anchor_source, anchor_widget):
+        width, height = self._dimensions()
+        fit_scale = min(width / self.source.width, height / self.source.height)
+        self.scale = float(np.clip(scale, min(0.01, fit_scale * 0.25), max(8.0, fit_scale)))
+        image_width, image_height = self.source.width * self.scale, self.source.height * self.scale
+        self.offset = (max(0, (width - image_width) / 2), max(0, (height - image_height) / 2))
+        scroll_width, scroll_height = max(width, image_width), max(height, image_height)
+        self.canvas.configure(scrollregion=(0, 0, scroll_width, scroll_height))
+        left = np.clip(self.offset[0] + anchor_source[0] * self.scale - anchor_widget[0], 0, max(0, scroll_width - width))
+        top = np.clip(self.offset[1] + anchor_source[1] * self.scale - anchor_widget[1], 0, max(0, scroll_height - height))
+        self.canvas.xview_moveto(float(left) / scroll_width)
+        self.canvas.yview_moveto(float(top) / scroll_height)
+        self.zoom_text.set(f"{self.scale * 100:.0f}%")
+        self._schedule_render()
+
+    def _xscrolled(self, first, last):
+        self.horizontal_scroll.set(first, last)
+        self._schedule_render()
+
+    def _yscrolled(self, first, last):
+        self.vertical_scroll.set(first, last)
+        self._schedule_render()
+
+    def _schedule_render(self):
+        if self.source is not None and self._redraw_job is None:
+            self._redraw_job = self.after_idle(self._render)
+
+    def _render(self):
+        self._redraw_job = None
+        if self.source is None or self._rendering:
+            return
+        self._rendering = True
+        try:
+            width, height = self._dimensions()
+            left = max(self.offset[0], self.canvas.canvasx(0))
+            top = max(self.offset[1], self.canvas.canvasy(0))
+            right = min(self.offset[0] + self.source.width * self.scale, self.canvas.canvasx(width))
+            bottom = min(self.offset[1] + self.source.height * self.scale, self.canvas.canvasy(height))
+            if right <= left or bottom <= top:
+                return
+            box = ((left - self.offset[0]) / self.scale, (top - self.offset[1]) / self.scale,
+                   min(self.source.width, (right - self.offset[0]) / self.scale),
+                   min(self.source.height, (bottom - self.offset[1]) / self.scale))
+            rendered = self.source.resize(
+                (max(1, round(right - left)), max(1, round(bottom - top))),
+                Image.Resampling.LANCZOS, box=box,
+            )
+            self.photo = ImageTk.PhotoImage(rendered, master=self.canvas)
+            self.canvas.coords(self.item, left, top)
+            self.canvas.itemconfigure(self.item, image=self.photo)
+        finally:
+            self._rendering = False
+
+    def _mouse_wheel(self, event):
+        direction = getattr(event, "delta", 0) or (1 if event.num == 4 else -1)
+        self.zoom_by(1.22 if direction > 0 else 1 / 1.22, event.x, event.y)
+        return "break"
+
+    def _start_pan(self, event):
+        self.canvas.focus_set()
+        self.canvas.scan_mark(event.x, event.y)
+        self.canvas.configure(cursor="fleur")
+
+    def _drag_pan(self, event):
+        self.canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def _resized(self, _event):
+        width, height = self._dimensions()
+        self.canvas.coords(self.placeholder, width / 2, height / 2)
+        if self.source is None:
+            return
+        if self.fit_mode:
+            self.fit()
+        else:
+            self._set_scale(self.scale, self.source_point_at(width / 2, height / 2), (width / 2, height / 2))
+
+    def _destroyed(self, event):
+        if event.widget is self and self._redraw_job is not None:
+            self.after_cancel(self._redraw_job)
+            self._redraw_job = None
+
+
 def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, clump_mode=DEFAULT_CLUMP_MODE):
     scan_path = Path(scan_path)
     overlay_win = tk.Toplevel(parent)
@@ -1026,19 +1204,8 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
             font=("Segoe UI", 9),
         ).pack(side="left", padx=(0, 16))
 
-    image_frame = tk.Frame(overlay_win, bg="#101820", highlightthickness=1, highlightbackground="#20343b")
-    image_frame.pack(fill="both", expand=True, padx=14, pady=(0, 10))
-    image_frame.columnconfigure(0, weight=1)
-    image_frame.rowconfigure(0, weight=1)
-
-    image_label = tk.Label(
-        image_frame,
-        text="Building overlay...",
-        bg="#101820",
-        fg="#c7d8d2",
-        font=("Segoe UI", 12),
-    )
-    image_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+    viewer = _ZoomableOverlayView(overlay_win)
+    viewer.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
     footer = tk.Frame(overlay_win, bg="#f4f7f5")
     footer.pack(fill="x", padx=14, pady=(0, 12))
@@ -1055,22 +1222,17 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
     save_button = ttk.Button(footer, text="Save Overlay", state=tk.DISABLED)
     save_button.pack(side="right")
 
-    last = {"image": None, "photo": None}
+    last = {"image": None}
 
     def display_overlay(overlay, result, err):
         if err is not None:
             status.set("Overlay failed")
-            image_label.config(text="Could not build overlay.")
+            viewer.show_error()
             messagebox.showerror("SeedSizer Overlay", str(err), parent=overlay_win)
             return
 
-        display = overlay.copy()
-        display.thumbnail((1040, 650), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(display)
-        image_label.config(image=photo, text="")
-        image_label.image = photo
+        viewer.set_image(overlay)
         last["image"] = overlay
-        last["photo"] = photo
         status.set(
             f"Count {result['sscount']} | accepted {result['AcceptedObjectCount']} | "
             f"rejected {result['RejectedObjectCount']} | raw {result['RawObjectCount']}"
@@ -1099,7 +1261,9 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
     def worker():
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                overlay, result = CreateOverlay(scan_path, calibration=calibration, clump_mode=clump_mode)
+                overlay, result = CreateOverlay(
+                    scan_path, calibration=calibration, max_side=TESTER_PREVIEW_MAX_SIDE, clump_mode=clump_mode,
+                )
             overlay_win.after(0, lambda: display_overlay(overlay, result, None))
         except Exception as exc:
             overlay_win.after(0, lambda exc=exc: display_overlay(None, None, exc))
