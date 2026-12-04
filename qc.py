@@ -58,10 +58,12 @@ def check(df, count_col, weight_col, tolerance=TOLERANCE, expected_tsm=None):
             status.append("FAIL")
             reason.append(f"Weight implies only ~{imp:.0f} seeds; too little seed to count from a scan.")
             continue
+        # r = implied / count = TSM / expected. r > 1: TSM above the median, so the
+        # count is too LOW; r < 1: TSM below the median, so the count is too HIGH.
         if not np.isfinite(r) or r > tolerance:
-            status.append("FAIL"); reason.append(f"TSM {t:.3f} far below run median {expected_tsm:.3f}; count is too high.")
-        elif r < 1 / tolerance:
             status.append("FAIL"); reason.append(f"TSM {t:.3f} far above run median {expected_tsm:.3f}; count is too low.")
+        elif r < 1 / tolerance:
+            status.append("FAIL"); reason.append(f"TSM {t:.3f} far below run median {expected_tsm:.3f}; count is too high.")
         elif r > 1.25 or r < 0.8:
             status.append("CHECK"); reason.append(f"TSM {t:.3f} drifts from run median {expected_tsm:.3f}.")
         else:
@@ -103,7 +105,11 @@ def main(argv=None):
     if not bad.empty:
         print(f"\n  worst offenders:")
         cols = [id_col, count_col, weight_col, "TSM", "ImpliedCount", "Reason"]
-        show = bad.nsmallest(min(10, len(bad)), "TSM")[cols].copy()
+        # Rank by how far the count is off in either direction; sorting on TSM
+        # alone listed only over-counts and hid the under-counts.
+        severity = np.abs(np.log(bad["CountRatio"].astype(float).where(bad["CountRatio"] > 0)))
+        show = bad.assign(_severity=severity).sort_values("_severity", ascending=False, na_position="first")
+        show = show.head(10)[cols].copy()
         show[id_col] = show[id_col].astype(str).str.slice(0, 46)
         print(show.to_string(index=False))
 
