@@ -130,6 +130,24 @@ class ExistingOutputTests(unittest.TestCase):
         self.assertEqual(len(pd.read_csv(second)), 1)
 
 
+class ExistingOutputCancelTests(unittest.TestCase):
+    def test_overwrite_then_cancel_keeps_old_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "scans"
+            folder.mkdir()
+            _write_scan(folder / "a.tif")
+            first = S.Cycle(folder, progress_callback=lambda *a, **k: None)["output_csv"]
+            S.Cycle(folder, progress_callback=lambda *a, **k: None,
+                    on_existing_output=lambda path: "overwrite", should_cancel=lambda: True)
+            self.assertEqual(len(pd.read_csv(first)), 1)
+
+    def test_error_row_survives_calibration_failure(self):
+        with mock.patch.object(S, "_calibration_from_settings", side_effect=ValueError("NaN DPI")):
+            row = S._error_result(Path("x.tif"), OSError("bad"))
+        self.assertEqual(row["sscount"], "")
+        self.assertTrue(row["ProcessingNote"].startswith("ERROR"))
+
+
 class SixteenBitTests(unittest.TestCase):
     """#10 / D4: 16-bit scans are scaled into the 0-255 units the thresholds use."""
 

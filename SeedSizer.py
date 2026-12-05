@@ -437,9 +437,12 @@ def _empty_result(path, processing_note, raw_object_count, rejected_object_count
 def _error_result(path, exc, calibration=None, clump_mode=None):
     """Row for a scan that could not be processed. Counts are blank, not 0, so a
     failed scan can't be mistaken for an empty packet."""
+    try:
+        calibration_info = _calibration_from_settings(path, calibration)
+    except Exception:       # the same broken file may fail here too; the row must still be written
+        calibration_info = {"mode": "", "ppi": float("nan"), "note": ""}
     with contextlib.redirect_stdout(io.StringIO()):
-        row = _empty_result(path, "", 0, calibration_info=_calibration_from_settings(path, calibration),
-                            clump_mode=clump_mode)
+        row = _empty_result(path, "", 0, calibration_info=calibration_info, clump_mode=clump_mode)
     row.update(sscount="", RawObjectCount="", AcceptedObjectCount="", RejectedObjectCount="",
                ProcessingNote=f"ERROR: scan could not be processed ({type(exc).__name__}: {exc}). Count left blank.")
     return row
@@ -877,13 +880,12 @@ def _output_csv_path(folder_path, reserved_paths=None):
 
 
 def _resolve_existing_output(output_csv, on_existing_output=None, reserved_paths=None):
-    """on_existing_output(path) returns "overwrite" or "new"; without one
-    (scripts, tests) a new timestamped file is written."""
+    """Returns (path, overwrite). on_existing_output(path) returns "overwrite" or
+    "new"; without one (scripts, tests) a new timestamped file is written."""
     if not output_csv.exists():
-        return output_csv
+        return output_csv, False
     if on_existing_output and on_existing_output(output_csv) == "overwrite":
-        output_csv.unlink()
-        return output_csv
+        return output_csv, True     # replaced when the first new row is written, so a cancel loses nothing
     stamp = time.strftime("%Y%m%d-%H%M%S")
     new_csv, index = output_csv.with_name(f"{output_csv.stem}_{stamp}.csv"), 2
     while new_csv.exists():
@@ -891,13 +893,14 @@ def _resolve_existing_output(output_csv, on_existing_output=None, reserved_paths
     if reserved_paths is not None:
         reserved_paths.add(new_csv.resolve())
     print(f"{output_csv.name} already exists; writing {new_csv.name}", flush=True)
-    return new_csv
+    return new_csv, False
 
 
 def _ask_existing_output(parent, csv_path, timeout_s=60):
     """Overwrite / new-file prompt with a visible countdown. No answer (the
     operator may be away) or closing it means a new file, so nothing is lost."""
     choice = {"value": "new"}
+    previous_grab = parent.grab_current()
     dialog = tk.Toplevel(parent)
     dialog.title("Results file already exists")
     dialog.resizable(False, False)
@@ -942,6 +945,8 @@ def _ask_existing_output(parent, csv_path, timeout_s=60):
     new_button.focus_set()
     dialog.grab_set()
     dialog.wait_window()
+    if previous_grab is not None and previous_grab.winfo_exists():
+        previous_grab.grab_set()    # e.g. the queue window, so the menu stays locked mid-run
     return choice["value"]
 
 
@@ -994,8 +999,9 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
     tif_files = _find_tif_files(folder_path)
     output_csv = _output_csv_path(folder_path, reserved_paths=reserved_outputs)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
+    overwrite = False
     if tif_files:
-        output_csv = _resolve_existing_output(output_csv, on_existing_output, reserved_outputs)
+        output_csv, overwrite = _resolve_existing_output(output_csv, on_existing_output, reserved_outputs)
 
     if progress_callback:
         progress_callback(
@@ -1031,7 +1037,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
     result = []
     try:
         cancelled = _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
-                                 calibration, clump_mode, result, should_cancel)
+                                 calibration, clump_mode, result, should_cancel, overwrite)
     except BaseException:
         if progress and close_progress:
             try:
@@ -1066,7 +1072,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
 
 
 def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
-                 calibration, clump_mode, result, should_cancel=None):
+                 calibration, clump_mode, result, should_cancel=None, overwrite=False):
     """Process each file, appending to output_csv. Returns True if cancelled."""
     for i, tif_file in enumerate(tif_files):
         if should_cancel is not None and should_cancel():
@@ -1098,10 +1104,9 @@ def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback
         result.append({"path": tif_file, "stats": stats, "output_csv": output_csv, "failed": failed})
 
         df_row = pd.DataFrame([stats]) 
-        file_exists = output_csv.exists()
-
-        # append cycle data to output CSV
-        df_row.to_csv(output_csv, mode="a", header=not file_exists, index=False)
+        write_mode = "w" if overwrite else "a"
+        df_row.to_csv(output_csv, mode=write_mode, header=overwrite or not output_csv.exists(), index=False)
+        overwrite = False
         print(f"Added {tif_file.name} to {output_csv.name}", flush=True)
         if progress_callback:
             progress_callback(
