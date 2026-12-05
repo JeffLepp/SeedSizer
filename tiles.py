@@ -19,7 +19,7 @@ isolation would compute its threshold and reference seed area from that tile
 alone, which is not what happens in production and would measure the wrong
 thing. The tile counts are checked to sum to SeedSizer.Run()'s own total.
 """
-import os, sys, csv, html, io, contextlib
+import os, sys, csv, html, io, contextlib, hashlib
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,7 +97,14 @@ TILE_MARGIN_MM = 4.0
 
 def sample(scan, n_tiles=24, tile_mm=50.0):
     n_tiles, tile_mm = int(n_tiles), float(tile_mm)
-    out = os.path.join(HERE, "TileCheck", os.path.splitext(os.path.basename(scan))[0][:40])
+    # Truncated stem + hash of the full name: scans of the same pot at different
+    # temperatures/flats share their first 40 characters and used to collide.
+    stem = os.path.splitext(os.path.basename(scan))[0]
+    out = os.path.join(HERE, "TileCheck", f"{stem[:40]}_{hashlib.sha1(stem.encode()).hexdigest()[:8]}")
+    counts_path = os.path.join(out, "counts.csv")
+    if _has_hand_counts(counts_path):
+        sys.exit(f"{counts_path} already holds hand counts; refusing to overwrite them.\n"
+                 f"Move or rename that folder first if you really want to resample this scan.")
     os.makedirs(out, exist_ok=True)
 
     print(f"detecting on the whole scan ({os.path.basename(scan)}) ...", flush=True)
@@ -151,6 +158,9 @@ def sample(scan, n_tiles=24, tile_mm=50.0):
         picked += take
         print(f"  bin {name:12s}: {len(pool):5d} tiles available, took {len(take)}")
 
+    if not picked:
+        sys.exit(f"no {tile_mm:g} mm tiles fit on this {W}x{H} px scan; try a smaller tile_mm.")
+
     mg = int(round(TILE_MARGIN_MM * PX_PER_MM))
     rows = []
     for k, c in enumerate(sorted(picked, key=lambda c: c["pred"])):
@@ -192,7 +202,7 @@ def sample(scan, n_tiles=24, tile_mm=50.0):
                      "seedsizer_count": c["pred"], "objects": c["objects"],
                      "clumps": c["clumps"], "my_count": ""})
 
-    with open(os.path.join(out, "counts.csv"), "w", newline="") as f:
+    with open(counts_path, "w", newline="") as f:
         w = csv.DictWriter(f, list(rows[0]))
         w.writeheader()
         w.writerows(rows)
@@ -200,19 +210,27 @@ def sample(scan, n_tiles=24, tile_mm=50.0):
     print(f"\nopen: {os.path.join(out, 'index.html')}")
 
 
+def _has_hand_counts(counts_path):
+    if not os.path.exists(counts_path):
+        return False
+    with open(counts_path, newline="") as f:
+        return any((r.get("my_count") or "").strip() for r in csv.DictReader(f))
+
+
 def write_html(out, scan, rows, tile_mm, total, degenerate):
     cards = []
     for r in rows:
+        tile = html.escape(r["tile"], quote=True)
         cards.append(f"""
     <div class="card">
       <div class="hd"><b>{html.escape(r['tile'])}</b>
         <span class="bin">{html.escape(r['bin'])}</span></div>
-      <a href="{r['tile']}.png" target="_blank"><img src="{r['tile']}.png" loading="lazy"></a>
+      <a href="{tile}.png" target="_blank"><img src="{tile}.png" loading="lazy"></a>
       <div class="row">
         <span>SeedSizer: <b>{r['seedsizer_count']}</b></span>
         <span>objects {r['objects']} &middot; clumps {r['clumps']}</span>
       </div>
-      <div class="row"><a href="{r['tile']}_marked.png" target="_blank">what it detected &rarr;</a></div>
+      <div class="row"><a href="{tile}_marked.png" target="_blank">what it detected &rarr;</a></div>
     </div>""")
     doc = f"""<title>Tile check - {html.escape(scan)}</title>
 <style>
@@ -247,9 +265,13 @@ def score(tiles_dir):
     path = os.path.join(tiles_dir, "counts.csv")
     if not os.path.exists(path):
         sys.exit(f"no {path}")
-    rows = [r for r in csv.DictReader(open(path)) if r["my_count"].strip() != ""]
+    with open(path, newline="") as f:
+        rows = [r for r in csv.DictReader(f) if (r.get("my_count") or "").strip() != ""]
     if not rows:
         sys.exit("no counts entered yet: fill in the my_count column of counts.csv")
+    bad = [r["tile"] for r in rows if not _is_number(r["my_count"])]
+    if bad:
+        sys.exit(f"my_count is not a number for: {', '.join(bad)}")
     pred = np.array([float(r["seedsizer_count"]) for r in rows])
     mine = np.array([float(r["my_count"]) for r in rows])
     print(f"{len(rows)} tiles counted   your total {int(mine.sum())}   "
@@ -264,6 +286,14 @@ def score(tiles_dir):
         print(f"\nper-tile ratio: median {np.median(r):.3f}  "
               f"within10% {100*np.mean(np.abs(r-1)<=.1):.0f}%  "
               f"worst {r.max():.2f}x / {r.min():.2f}x")
+
+
+def _is_number(text):
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
 
 
 if __name__ == "__main__":

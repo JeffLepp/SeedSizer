@@ -17,12 +17,12 @@ import numpy as np
 import tifffile
 import openpyxl
 import contextlib
-import hashlib
 import io
 import re
 import sys
 import os
 import gc
+import queue
 import threading
 import time
 
@@ -100,10 +100,27 @@ OVERLAY_COLORS = {
 
 
 def _as_grayscale_float(raw_image):
+    if raw_image.dtype == np.uint16:    # thresholds below are in 0-255 units
+        raw_image = raw_image.astype(np.float32) * np.float32(255.0 / 65535.0)
     if raw_image.ndim == 2:
         return raw_image.astype(np.float32)
 
-    return np.mean(raw_image[:, :, :3], axis=2).astype(np.float32)
+    if raw_image.ndim == 3:
+        channels_last = raw_image.shape[2]
+        if channels_last in (3, 4):                     # RGB / RGBA: average colour, drop alpha
+            return np.mean(raw_image[:, :, :3], axis=2).astype(np.float32)
+        if channels_last == 2:                          # gray + alpha: the gray channel only
+            return raw_image[:, :, 0].astype(np.float32)
+        if channels_last == 1:
+            return raw_image[:, :, 0].astype(np.float32)
+        if raw_image.shape[0] in (3, 4) and channels_last > 4:   # planar (C, H, W)
+            return np.mean(raw_image[:3], axis=0).astype(np.float32)
+
+    # Multi-page stacks and other layouts used to be averaged over the wrong
+    # axis without any warning; refuse them so the error is visible.
+    raise ValueError(
+        f"Unsupported image layout {raw_image.shape}; expected one grayscale or RGB page."
+    )
 
 
 def _quality_note(parts):
@@ -240,6 +257,9 @@ def _resolution_unit_to_inches(unit):
 
 
 def _read_metadata_dpi(path):
+    """Return (x_dpi, y_dpi, source, error). error is a short message when the
+    metadata could not be read at all, so the calibration note can say so."""
+    errors = []
     suffix = path.suffix.lower()
     if suffix in {".tif", ".tiff"}:
         try:
@@ -249,9 +269,9 @@ def _read_metadata_dpi(path):
                 y = _ratio_to_float(tags["YResolution"].value if "YResolution" in tags else None)
                 unit = _resolution_unit_to_inches(tags["ResolutionUnit"].value if "ResolutionUnit" in tags else None)
                 if x and y and unit:
-                    return x * unit, y * unit, "TIFF metadata"
-        except Exception:
-            pass
+                    return x * unit, y * unit, "TIFF metadata", None
+        except Exception as exc:
+            errors.append(f"TIFF tags unreadable ({type(exc).__name__})")
 
     try:
         with Image.open(path) as img:
@@ -260,11 +280,11 @@ def _read_metadata_dpi(path):
                 x = _ratio_to_float(dpi[0])
                 y = _ratio_to_float(dpi[1])
                 if x and y:
-                    return x, y, "image metadata"
-    except Exception:
-        pass
+                    return x, y, "image metadata", None
+    except Exception as exc:
+        errors.append(f"image header unreadable ({type(exc).__name__})")
 
-    return None, None, None
+    return None, None, None, "; ".join(errors) or None
 
 
 def _format_dpi(value):
@@ -274,13 +294,18 @@ def _format_dpi(value):
 def _calibration_from_settings(path, calibration=None):
     calibration = calibration or {}
     mode = calibration.get("mode", "auto")
+    notes = []
     default_dpi = float(calibration.get("default_dpi", PPI) or PPI)
+    if not (MIN_PLAUSIBLE_DPI <= default_dpi <= MAX_PLAUSIBLE_DPI):
+        notes.append(f"Default DPI {_format_dpi(default_dpi)} looks implausible; using {_format_dpi(PPI)}.")
+        default_dpi = float(PPI)
     manual_dpi = float(calibration.get("manual_dpi", default_dpi) or default_dpi)
     ppi = default_dpi
     mode_label = mode
-    notes = []
 
-    metadata_x, metadata_y, metadata_source = _read_metadata_dpi(path)
+    metadata_x, metadata_y, metadata_source, metadata_error = _read_metadata_dpi(path)
+    if metadata_error:
+        notes.append(f"Could not read image DPI metadata: {metadata_error}.")
     metadata_valid = False
     metadata_ppi = None
     if metadata_x and metadata_y:
@@ -290,15 +315,16 @@ def _calibration_from_settings(path, calibration=None):
             MIN_PLAUSIBLE_DPI <= metadata_ppi <= MAX_PLAUSIBLE_DPI
             and axis_mismatch <= MAX_DPI_AXIS_MISMATCH
         )
+        # Say only that the metadata was ignored; which DPI is used instead
+        # depends on the mode and is reported below.
         if axis_mismatch > MAX_DPI_AXIS_MISMATCH:
             notes.append(
                 f"Image DPI axes disagree ({_format_dpi(metadata_x)} x {_format_dpi(metadata_y)});"
-                f" using {_format_dpi(default_dpi)} DPI default."
+                " metadata ignored."
             )
         elif not (MIN_PLAUSIBLE_DPI <= metadata_ppi <= MAX_PLAUSIBLE_DPI):
             notes.append(
-                f"Image DPI metadata looks implausible ({_format_dpi(metadata_ppi)});"
-                f" using {_format_dpi(default_dpi)} DPI default."
+                f"Image DPI metadata looks implausible ({_format_dpi(metadata_ppi)}); metadata ignored."
             )
 
     if mode == "manual":
@@ -332,7 +358,9 @@ def _calibration_from_settings(path, calibration=None):
                     f"Using {metadata_source} DPI {_format_dpi(ppi)} instead of"
                     f" default {_format_dpi(default_dpi)}."
                 )
-        elif not notes:
+        elif notes:
+            notes.append(f"Using {_format_dpi(default_dpi)} DPI default.")
+        else:
             notes.append(
                 f"No reliable image DPI metadata found; using {_format_dpi(default_dpi)} DPI default."
             )
@@ -356,7 +384,23 @@ def _calibration_columns(calibration_info):
     }
 
 
-def _empty_result(path, processing_note, raw_object_count, rejected_object_count=None, calibration_info=None):
+def _threshold_columns(threshold_info, clump_mode):
+    """Threshold/clump-mode columns, shared by every result row so the CSV
+    columns never shift between empty and non-empty scans."""
+    threshold_info = threshold_info or {}
+    used_fallback = threshold_info.get("used_fallback")
+    return {
+        "ThresholdMethod": "" if used_fallback is None else ("fixed_fallback" if used_fallback else "otsu"),
+        "ThresholdValue": float(threshold_info["threshold"]) if "threshold" in threshold_info else "",
+        "ThresholdCategory": threshold_info.get("category", ""),
+        "ThresholdOtsuForeground": float(threshold_info["otsu_foreground"]) if "otsu_foreground" in threshold_info else "",
+        "ThresholdFallbackForeground": float(threshold_info["fallback_foreground"]) if "fallback_foreground" in threshold_info else "",
+        "ClumpMode": clump_mode or "",
+    }
+
+
+def _empty_result(path, processing_note, raw_object_count, rejected_object_count=None, calibration_info=None,
+                  threshold_info=None, clump_mode=None):
     if rejected_object_count is None:
         rejected_object_count = raw_object_count
     calibration_info = calibration_info or _calibration_from_settings(path)
@@ -385,8 +429,23 @@ def _empty_result(path, processing_note, raw_object_count, rejected_object_count
         "AcceptedObjectCount": 0,
         "RejectedObjectCount": int(rejected_object_count),
         "ReferenceSeedArea": "",
+        **_threshold_columns(threshold_info, clump_mode),
         **_calibration_columns(calibration_info),
     }
+
+
+def _error_result(path, exc, calibration=None, clump_mode=None):
+    """Row for a scan that could not be processed. Counts are blank, not 0, so a
+    failed scan can't be mistaken for an empty packet."""
+    try:
+        calibration_info = _calibration_from_settings(path, calibration)
+    except Exception:       # the same broken file may fail here too; the row must still be written
+        calibration_info = {"mode": "", "ppi": float("nan"), "note": ""}
+    with contextlib.redirect_stdout(io.StringIO()):
+        row = _empty_result(path, "", 0, calibration_info=calibration_info, clump_mode=clump_mode)
+    row.update(sscount="", RawObjectCount="", AcceptedObjectCount="", RejectedObjectCount="",
+               ProcessingNote=f"ERROR: scan could not be processed ({type(exc).__name__}: {exc}). Count left blank.")
+    return row
 
 
 def _degenerate_prefix(threshold_info):
@@ -515,7 +574,7 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
 
     binary_image = grayscale_image > threshold_value
     binary_clean = remove_small_objects(binary_image, min_size=int(pp_sqmm * FILTER))
-    labeled_image = label(binary_clean)
+    labeled_image = label(binary_clean).astype(np.int32, copy=False)    # int64 -> int32 halves memory; far below 2**31 objects
 
 
     ### Image Analysis ###
@@ -540,7 +599,8 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
 
     if df.empty:
         result = _empty_result(path, _degenerate_prefix(threshold_info)
-                               + "No seed-like objects found after thresholding.", raw_object_count, 0, calibration_info)
+                               + "No seed-like objects found after thresholding.", raw_object_count, 0, calibration_info,
+                               threshold_info, clump_mode)
         diagnostics = _diagnostics_payload(
             path, grayscale_image, labeled_image, df_all, df, pd.DataFrame(),
             threshold_value, threshold_info, result,
@@ -556,7 +616,8 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
     if df.empty:
         result = _empty_result(path, _degenerate_prefix(threshold_info)
                                + "All detected objects had invalid shape measurements.", raw_object_count,
-                               calibration_info=calibration_info)
+                               calibration_info=calibration_info, threshold_info=threshold_info,
+                               clump_mode=clump_mode)
         diagnostics = _diagnostics_payload(
             path, grayscale_image, labeled_image, df_all, df, pd.DataFrame(),
             threshold_value, threshold_info, result,
@@ -622,6 +683,11 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
         quality_notes.append("Most thresholded objects were rejected as dust/artifacts.")
     if len(df_filtered) >= 20 and reference_seed_area <= MIN_REFERENCE_SEED_AREA_MM2 * 1.05:
         quality_notes.append("Reference seed area hit the lower safety bound; inspect scan quality.")
+    if total_size >= 50 and total_size > 10 * len(df_filtered):    # correct clumpy packets in tests stay under 6x
+        # Real packets are mostly separate seeds; a count driven by a few huge objects means glare, a
+        # lifted lid, the wrong DPI or a non-black bed. Flag it; the count itself is unchanged.
+        quality_notes.insert(0, f"WARNING: implausible count: {total_size} seeds estimated from only "
+                                f"{len(df_filtered)} accepted objects. Check the overlay before using this row.")
     if calibration_info["note"]:
         quality_notes.append(f"Calibration check: {calibration_info['note']}")
     processing_note = _quality_note(quality_notes)
@@ -671,12 +737,7 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
         "AcceptedObjectCount": int(len(df_filtered)),
         "RejectedObjectCount": int(raw_object_count - len(df_filtered)),
         "ReferenceSeedArea": float(reference_seed_area),
-        "ThresholdMethod": "fixed_fallback" if threshold_info["used_fallback"] else "otsu",
-        "ThresholdValue": float(threshold_value),
-        "ThresholdCategory": threshold_info["category"],
-        "ThresholdOtsuForeground": float(threshold_info["otsu_foreground"]),
-        "ThresholdFallbackForeground": float(threshold_info["fallback_foreground"]),
-        "ClumpMode": clump_mode,
+        **_threshold_columns(threshold_info, clump_mode),
         **_calibration_columns(calibration_info),
     }
     diagnostics = _diagnostics_payload(
@@ -803,30 +864,15 @@ def _safe_filename_part(value):
     return safe or "scan"
 
 
-def _folder_output_tag(folder_path):
-    resolved = str(Path(folder_path).resolve())
-    return hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
-
-
 def _default_output_dir(folder_path):
     return Path(folder_path).parent
 
 
-def _output_csv_path(folder_path, output_dir=None, reserved_paths=None):
+def _output_csv_path(folder_path, reserved_paths=None):
+    """Save each scan folder's CSV in its parent directory."""
     folder_path = Path(folder_path)
-    if output_dir:
-        output_dir = Path(output_dir)
-    else:
-        output_dir = _default_output_dir(folder_path)
-
-    try:
-        custom_output = output_dir.resolve() != _default_output_dir(folder_path).resolve()
-    except OSError:
-        custom_output = True
-
+    output_dir = _default_output_dir(folder_path)
     stem = f"{_safe_filename_part(folder_path.name)}_data"
-    if custom_output:
-        stem = f"{stem}_{_folder_output_tag(folder_path)}"
 
     candidate = output_dir / f"{stem}.csv"
     if reserved_paths is not None:
@@ -836,6 +882,77 @@ def _output_csv_path(folder_path, output_dir=None, reserved_paths=None):
             index += 1
         reserved_paths.add(candidate.resolve())
     return candidate
+
+
+def _resolve_existing_output(output_csv, on_existing_output=None, reserved_paths=None):
+    """Returns (path, overwrite). on_existing_output(path) returns "overwrite" or
+    "new"; without one (scripts, tests) a new timestamped file is written."""
+    if not output_csv.exists():
+        return output_csv, False
+    if on_existing_output and on_existing_output(output_csv) == "overwrite":
+        return output_csv, True     # replaced when the first new row is written, so a cancel loses nothing
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    new_csv, index = output_csv.with_name(f"{output_csv.stem}_{stamp}.csv"), 2
+    while new_csv.exists():
+        new_csv, index = output_csv.with_name(f"{output_csv.stem}_{stamp}_{index}.csv"), index + 1
+    if reserved_paths is not None:
+        reserved_paths.add(new_csv.resolve())
+    print(f"{output_csv.name} already exists; writing {new_csv.name}", flush=True)
+    return new_csv, False
+
+
+def _ask_existing_output(parent, csv_path, timeout_s=60):
+    """Overwrite / new-file prompt with a visible countdown. No answer (the
+    operator may be away) or closing it means a new file, so nothing is lost."""
+    choice = {"value": "new"}
+    previous_grab = parent.grab_current()
+    dialog = tk.Toplevel(parent)
+    dialog.title("Results file already exists")
+    dialog.resizable(False, False)
+    dialog.transient(parent.winfo_toplevel())
+    body = ttk.Frame(dialog, padding=18)
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text="This folder has been processed before", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+    ttk.Label(body, text=f"{csv_path.name} already exists in\n{csv_path.parent}", wraplength=440,
+              justify="left").pack(anchor="w", pady=(6, 10))
+    ttk.Label(body, text="Overwrite it, or save this run to a new file?").pack(anchor="w")
+    countdown = ttk.Label(body)
+    countdown.pack(anchor="w", pady=(12, 4))
+    bar = ttk.Progressbar(body, length=440, maximum=timeout_s)
+    bar.pack(fill="x")
+    buttons = ttk.Frame(body)
+    buttons.pack(fill="x", pady=(14, 0))
+
+    def pick(value):
+        choice["value"] = value
+        dialog.destroy()
+
+    new_button = ttk.Button(buttons, text="Save as New File", command=lambda: pick("new"))
+    new_button.pack(side="right")
+    ttk.Button(buttons, text="Overwrite", command=lambda: pick("overwrite")).pack(side="right", padx=(0, 8))
+    dialog.protocol("WM_DELETE_WINDOW", lambda: pick("new"))
+    dialog.bind("<Escape>", lambda _e: pick("new"))
+    deadline = time.monotonic() + timeout_s
+
+    def tick():
+        if not dialog.winfo_exists():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pick("new")
+            return
+        secs = int(np.ceil(remaining))
+        countdown.config(text=f"Saving to a new timestamped file in {secs // 60}:{secs % 60:02d}")
+        bar["value"] = remaining
+        dialog.after(200, tick)
+
+    tick()
+    new_button.focus_set()
+    dialog.grab_set()
+    dialog.wait_window()
+    if previous_grab is not None and previous_grab.winfo_exists():
+        previous_grab.grab_set()    # e.g. the queue window, so the menu stays locked mid-run
+    return choice["value"]
 
 
 def _create_progress_window(total_files, root=None):
@@ -859,7 +976,15 @@ def _create_progress_window(total_files, root=None):
         progress_bar.pack(pady=10)
         progress_bar["maximum"] = total_files
 
+        # Closing this window mid-run used to raise TclError on the next update and
+        # abort the folder with a partial CSV; and without a grab the start menu
+        # stayed clickable, so a second run could start inside this one.
+        progress_win.protocol("WM_DELETE_WINDOW", lambda: None)
         progress_win.update()
+        try:
+            progress_win.grab_set()
+        except tk.TclError:
+            pass
         return progress_win, label_status, label_file, progress_bar
     except tk.TclError as exc:
         print(f"Progress window unavailable ({exc}); continuing in console.", flush=True)
@@ -867,7 +992,8 @@ def _create_progress_window(total_files, root=None):
 
 
 def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None,
-          output_dir=None, reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+          reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE,
+          should_cancel=None, on_existing_output=None):
     folder_path = Path(folder)
     if not folder_path.is_dir():
         print(f"Selected folder does not exist: {folder_path}")
@@ -876,8 +1002,11 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         return {"folder": folder_path, "output_csv": None, "rows": []}
 
     tif_files = _find_tif_files(folder_path)
-    output_csv = _output_csv_path(folder_path, output_dir, reserved_outputs)
+    output_csv = _output_csv_path(folder_path, reserved_paths=reserved_outputs)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
+    overwrite = False
+    if tif_files:
+        output_csv, overwrite = _resolve_existing_output(output_csv, on_existing_output, reserved_outputs)
 
     if progress_callback:
         progress_callback(
@@ -911,41 +1040,21 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         return {"folder": folder_path, "output_csv": output_csv, "rows": []}
 
     result = []
-    for i, tif_file in enumerate(tif_files):
+    try:
+        cancelled = _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
+                                 calibration, clump_mode, result, should_cancel, overwrite)
+    except BaseException:
+        if progress and close_progress:
+            try:
+                progress[0].destroy()
+            except tk.TclError:
+                pass
+        raise
 
-        if progress_callback:
-            progress_callback(
-                "file_start",
-                folder_path=folder_path,
-                output_csv=output_csv,
-                file_index=i,
-                total_files=len(tif_files),
-                file_name=tif_file.name,
-            )
-        elif progress:
-            progress_win, label_status, label_file, progress_bar = progress
-            label_file.config(text=f"Processing {tif_file.name}")
-            progress_bar["value"] = i
-            progress_win.update()
-
-        stats = Run(tif_file, calibration=calibration, clump_mode=clump_mode)
-        result.append({"path": tif_file, "stats": stats, "output_csv": output_csv})
-
-        df_row = pd.DataFrame([stats]) 
-        file_exists = output_csv.exists()
-
-        # append cycle data to output CSV
-        df_row.to_csv(output_csv, mode="a", header=not file_exists, index=False)
-        print(f"Added {tif_file.name} to {output_csv.name}", flush=True)
-        if progress_callback:
-            progress_callback(
-                "file_done",
-                folder_path=folder_path,
-                output_csv=output_csv,
-                file_index=i + 1,
-                total_files=len(tif_files),
-                file_name=tif_file.name,
-            )
+    if cancelled:
+        if progress and close_progress:
+            progress[0].destroy()
+        return {"folder": folder_path, "output_csv": output_csv, "rows": result, "failed": [r["path"].name for r in result if r["failed"]], "cancelled": True}
 
     if progress_callback:
         progress_callback(
@@ -964,20 +1073,67 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         if close_progress:
             progress_win.destroy()
 
-    return {"folder": folder_path, "output_csv": output_csv, "rows": result}
+    return {"folder": folder_path, "output_csv": output_csv, "rows": result, "failed": [r["path"].name for r in result if r["failed"]]}
 
 
-def CycleQueue(folders, root=None, output_dirs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
+                 calibration, clump_mode, result, should_cancel=None, overwrite=False):
+    """Process each file, appending to output_csv. Returns True if cancelled."""
+    for i, tif_file in enumerate(tif_files):
+        if should_cancel is not None and should_cancel():
+            print(f"Cancelled before {tif_file.name}; {i} of {len(tif_files)} files written.", flush=True)
+            return True
+
+        if progress_callback:
+            progress_callback(
+                "file_start",
+                folder_path=folder_path,
+                output_csv=output_csv,
+                file_index=i,
+                total_files=len(tif_files),
+                file_name=tif_file.name,
+            )
+        elif progress:
+            progress_win, label_status, label_file, progress_bar = progress
+            label_file.config(text=f"Processing {tif_file.name}")
+            progress_bar["value"] = i
+            progress_win.update()
+
+        try:
+            stats = Run(tif_file, calibration=calibration, clump_mode=clump_mode)
+            failed = False
+        except Exception as exc:        # one bad scan gets an error row; the folder carries on
+            print(f"ERROR processing {tif_file.name}: {type(exc).__name__}: {exc}", flush=True)
+            stats = _error_result(tif_file, exc, calibration, clump_mode)
+            failed = True
+        result.append({"path": tif_file, "stats": stats, "output_csv": output_csv, "failed": failed})
+
+        df_row = pd.DataFrame([stats]) 
+        write_mode = "w" if overwrite else "a"
+        df_row.to_csv(output_csv, mode=write_mode, header=overwrite or not output_csv.exists(), index=False)
+        overwrite = False
+        print(f"Added {tif_file.name} to {output_csv.name}", flush=True)
+        if progress_callback:
+            progress_callback(
+                "file_done",
+                folder_path=folder_path,
+                output_csv=output_csv,
+                file_index=i + 1,
+                total_files=len(tif_files),
+                file_name=tif_file.name,
+            )
+    return False
+
+
+def CycleQueue(folders, root=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     folders = [Path(folder) for folder in folders if folder]
-    output_dirs = list(output_dirs or [None] * len(folders))
     reserved_outputs = set()
     total_folders = len(folders)
     queue_results = []
     for index, folder in enumerate(folders, start=1):
         print(f"Starting folder {index}/{total_folders}: {folder}", flush=True)
-        output_dir = output_dirs[index - 1] if index - 1 < len(output_dirs) else None
         summary = Cycle(folder, root, close_progress=index < total_folders,
-                        output_dir=output_dir, reserved_outputs=reserved_outputs,
+                        reserved_outputs=reserved_outputs,
                         calibration=calibration, clump_mode=clump_mode)
         if summary:
             queue_results.extend(summary["rows"])
@@ -987,6 +1143,219 @@ def CycleQueue(folders, root=None, output_dirs=None, calibration=None, clump_mod
 def _short_note(text, limit=90):
     text = str(text or "")
     return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def _run_in_background(widget, work, on_done, poll_ms=50):
+    """Run work() on a thread and hand its outcome to on_done(result, error) on
+    the Tk main thread.
+
+    Tk is not thread-safe, so the worker never touches a widget (not even
+    .after()); the main thread polls a queue instead. If the window is closed
+    before the work finishes, the result is dropped rather than drawn into
+    destroyed widgets.
+    """
+    outcome = queue.Queue(maxsize=1)
+
+    def run():
+        try:
+            outcome.put((work(), None))
+        except Exception as exc:
+            outcome.put((None, exc))
+
+    def poll():
+        try:
+            exists = bool(widget.winfo_exists())
+        except tk.TclError:
+            exists = False
+        if not exists:
+            return
+        try:
+            result, error = outcome.get_nowait()
+        except queue.Empty:
+            widget.after(poll_ms, poll)
+            return
+        on_done(result, error)
+
+    threading.Thread(target=run, daemon=True).start()
+    widget.after(poll_ms, poll)
+
+
+class _ZoomableOverlayView(tk.Frame):
+    """Scrollable overlay preview; render only the visible part when zoomed in."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg="#101820", highlightthickness=1, highlightbackground="#20343b")
+        self.source = None
+        self.scale = 1.0
+        self.fit_mode = True
+        self.photo = None
+        self.offset = (0.0, 0.0)
+        self._redraw_job = None
+        self._rendering = False
+
+        toolbar = tk.Frame(self, bg="#e8efeb")
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        toolbar.columnconfigure(0, weight=1)
+        tk.Label(
+            toolbar, text="Mouse wheel: zoom  •  Click and drag: move",
+            bg="#e8efeb", fg="#52615c", font=("Segoe UI", 9),
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=7)
+        self.zoom_text = tk.StringVar(value="—")
+        self.zoom_out_button = ttk.Button(toolbar, text="−", width=3, command=lambda: self.zoom_by(1 / 1.25))
+        self.zoom_out_button.grid(row=0, column=1, padx=2)
+        tk.Label(toolbar, textvariable=self.zoom_text, width=7, bg="#e8efeb", fg="#2c3d37").grid(row=0, column=2)
+        self.zoom_in_button = ttk.Button(toolbar, text="+", width=3, command=lambda: self.zoom_by(1.25))
+        self.zoom_in_button.grid(row=0, column=3, padx=2)
+        self.actual_size_button = ttk.Button(toolbar, text="100%", width=7, command=self.actual_size)
+        self.actual_size_button.grid(row=0, column=4, padx=(8, 2))
+        self.fit_button = ttk.Button(toolbar, text="Fit", width=6, command=self.fit)
+        self.fit_button.grid(row=0, column=5, padx=(2, 6))
+        self.controls = (self.zoom_out_button, self.zoom_in_button, self.actual_size_button, self.fit_button)
+        for button in self.controls:
+            button.config(state=tk.DISABLED)
+
+        self.canvas = tk.Canvas(self, bg="#101820", highlightthickness=0, xscrollincrement=1, yscrollincrement=1)
+        self.horizontal_scroll = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.vertical_scroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(xscrollcommand=self._xscrolled, yscrollcommand=self._yscrolled)
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.vertical_scroll.grid(row=1, column=1, sticky="ns")
+        self.horizontal_scroll.grid(row=2, column=0, sticky="ew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.placeholder = self.canvas.create_text(
+            0, 0, text="Building overlay...", fill="#c7d8d2", font=("Segoe UI", 12),
+        )
+        self.item = self.canvas.create_image(0, 0, anchor="nw")
+        self.canvas.bind("<MouseWheel>", self._mouse_wheel)
+        self.canvas.bind("<Button-4>", self._mouse_wheel)
+        self.canvas.bind("<Button-5>", self._mouse_wheel)
+        self.canvas.bind("<ButtonPress-1>", self._start_pan)
+        self.canvas.bind("<B1-Motion>", self._drag_pan)
+        self.canvas.bind("<ButtonRelease-1>", lambda _event: self.canvas.configure(cursor=""))
+        self.canvas.bind("<Configure>", self._resized)
+        self.bind("<Destroy>", self._destroyed)
+
+    def _dimensions(self):
+        return max(1, self.canvas.winfo_width()), max(1, self.canvas.winfo_height())
+
+    def source_point_at(self, x, y):
+        return ((self.canvas.canvasx(x) - self.offset[0]) / self.scale,
+                (self.canvas.canvasy(y) - self.offset[1]) / self.scale)
+
+    def set_image(self, image):
+        self.source = image
+        self.canvas.itemconfigure(self.placeholder, state="hidden")
+        for button in self.controls:
+            button.config(state=tk.NORMAL)
+        self.fit()
+
+    def show_error(self):
+        self.canvas.itemconfigure(self.placeholder, text="Could not build overlay.", state="normal")
+
+    def fit(self):
+        if self.source is None:
+            return
+        width, height = self._dimensions()
+        self.fit_mode = True
+        scale = min(max(1, width - 24) / self.source.width, max(1, height - 24) / self.source.height)
+        self._set_scale(scale, (self.source.width / 2, self.source.height / 2), (width / 2, height / 2))
+
+    def actual_size(self):
+        self._zoom_to(1.0)
+
+    def zoom_by(self, factor, x=None, y=None):
+        self._zoom_to(self.scale * factor, x, y)
+
+    def _zoom_to(self, scale, x=None, y=None):
+        if self.source is None:
+            return
+        width, height = self._dimensions()
+        if x is None or y is None:
+            x, y = width / 2, height / 2
+        self.fit_mode = False
+        self._set_scale(scale, self.source_point_at(x, y), (x, y))
+
+    def _set_scale(self, scale, anchor_source, anchor_widget):
+        width, height = self._dimensions()
+        fit_scale = min(width / self.source.width, height / self.source.height)
+        self.scale = float(np.clip(scale, min(0.01, fit_scale * 0.25), max(8.0, fit_scale)))
+        image_width, image_height = self.source.width * self.scale, self.source.height * self.scale
+        self.offset = (max(0, (width - image_width) / 2), max(0, (height - image_height) / 2))
+        scroll_width, scroll_height = max(width, image_width), max(height, image_height)
+        self.canvas.configure(scrollregion=(0, 0, scroll_width, scroll_height))
+        left = np.clip(self.offset[0] + anchor_source[0] * self.scale - anchor_widget[0], 0, max(0, scroll_width - width))
+        top = np.clip(self.offset[1] + anchor_source[1] * self.scale - anchor_widget[1], 0, max(0, scroll_height - height))
+        self.canvas.xview_moveto(float(left) / scroll_width)
+        self.canvas.yview_moveto(float(top) / scroll_height)
+        self.zoom_text.set(f"{self.scale * 100:.0f}%")
+        self._schedule_render()
+
+    def _xscrolled(self, first, last):
+        self.horizontal_scroll.set(first, last)
+        self._schedule_render()
+
+    def _yscrolled(self, first, last):
+        self.vertical_scroll.set(first, last)
+        self._schedule_render()
+
+    def _schedule_render(self):
+        if self.source is not None and self._redraw_job is None:
+            self._redraw_job = self.after_idle(self._render)
+
+    def _render(self):
+        self._redraw_job = None
+        if self.source is None or self._rendering:
+            return
+        self._rendering = True
+        try:
+            width, height = self._dimensions()
+            left = max(self.offset[0], self.canvas.canvasx(0))
+            top = max(self.offset[1], self.canvas.canvasy(0))
+            right = min(self.offset[0] + self.source.width * self.scale, self.canvas.canvasx(width))
+            bottom = min(self.offset[1] + self.source.height * self.scale, self.canvas.canvasy(height))
+            if right <= left or bottom <= top:
+                return
+            box = ((left - self.offset[0]) / self.scale, (top - self.offset[1]) / self.scale,
+                   min(self.source.width, (right - self.offset[0]) / self.scale),
+                   min(self.source.height, (bottom - self.offset[1]) / self.scale))
+            rendered = self.source.resize(
+                (max(1, round(right - left)), max(1, round(bottom - top))),
+                Image.Resampling.LANCZOS, box=box,
+            )
+            self.photo = ImageTk.PhotoImage(rendered, master=self.canvas)
+            self.canvas.coords(self.item, left, top)
+            self.canvas.itemconfigure(self.item, image=self.photo)
+        finally:
+            self._rendering = False
+
+    def _mouse_wheel(self, event):
+        direction = getattr(event, "delta", 0) or (1 if event.num == 4 else -1)
+        self.zoom_by(1.22 if direction > 0 else 1 / 1.22, event.x, event.y)
+        return "break"
+
+    def _start_pan(self, event):
+        self.canvas.focus_set()
+        self.canvas.scan_mark(event.x, event.y)
+        self.canvas.configure(cursor="fleur")
+
+    def _drag_pan(self, event):
+        self.canvas.scan_dragto(event.x, event.y, gain=1)
+
+    def _resized(self, _event):
+        width, height = self._dimensions()
+        self.canvas.coords(self.placeholder, width / 2, height / 2)
+        if self.source is None:
+            return
+        if self.fit_mode:
+            self.fit()
+        else:
+            self._set_scale(self.scale, self.source_point_at(width / 2, height / 2), (width / 2, height / 2))
+
+    def _destroyed(self, event):
+        if event.widget is self and self._redraw_job is not None:
+            self.after_cancel(self._redraw_job)
+            self._redraw_job = None
 
 
 def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, clump_mode=DEFAULT_CLUMP_MODE):
@@ -1026,19 +1395,8 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
             font=("Segoe UI", 9),
         ).pack(side="left", padx=(0, 16))
 
-    image_frame = tk.Frame(overlay_win, bg="#101820", highlightthickness=1, highlightbackground="#20343b")
-    image_frame.pack(fill="both", expand=True, padx=14, pady=(0, 10))
-    image_frame.columnconfigure(0, weight=1)
-    image_frame.rowconfigure(0, weight=1)
-
-    image_label = tk.Label(
-        image_frame,
-        text="Building overlay...",
-        bg="#101820",
-        fg="#c7d8d2",
-        font=("Segoe UI", 12),
-    )
-    image_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+    viewer = _ZoomableOverlayView(overlay_win)
+    viewer.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
     footer = tk.Frame(overlay_win, bg="#f4f7f5")
     footer.pack(fill="x", padx=14, pady=(0, 12))
@@ -1055,22 +1413,17 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
     save_button = ttk.Button(footer, text="Save Overlay", state=tk.DISABLED)
     save_button.pack(side="right")
 
-    last = {"image": None, "photo": None}
+    last = {"image": None}
 
     def display_overlay(overlay, result, err):
         if err is not None:
             status.set("Overlay failed")
-            image_label.config(text="Could not build overlay.")
+            viewer.show_error()
             messagebox.showerror("SeedSizer Overlay", str(err), parent=overlay_win)
             return
 
-        display = overlay.copy()
-        display.thumbnail((1040, 650), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(display)
-        image_label.config(image=photo, text="")
-        image_label.image = photo
+        viewer.set_image(overlay)
         last["image"] = overlay
-        last["photo"] = photo
         status.set(
             f"Count {result['sscount']} | accepted {result['AcceptedObjectCount']} | "
             f"rejected {result['RejectedObjectCount']} | raw {result['RawObjectCount']}"
@@ -1081,30 +1434,46 @@ def _show_overlay_window(parent, scan_path, calibration=None, default_dir=None, 
         if last["image"] is None:
             return
         folder = Path(default_dir) if default_dir else scan_path.parent / "overlays"
-        folder.mkdir(parents=True, exist_ok=True)
+        # Only suggest the overlays folder if it exists; don't create it until the
+        # user actually saves there.
+        initial_dir = folder if folder.is_dir() else scan_path.parent
         filename = filedialog.asksaveasfilename(
             parent=overlay_win,
             title="Save overlay image",
-            initialdir=str(folder),
+            initialdir=str(initial_dir),
             initialfile=f"{scan_path.stem}_overlay.png",
             defaultextension=".png",
             filetypes=[("PNG image", "*.png"), ("JPEG image", "*.jpg"), ("All files", "*.*")],
         )
-        if filename:
-            last["image"].save(filename)
-            status.set(f"Saved overlay to {filename}")
+        if not filename:
+            return
+        try:
+            Path(filename).parent.mkdir(parents=True, exist_ok=True)
+            image = last["image"]
+            if Path(filename).suffix.lower() in {".jpg", ".jpeg"} and image.mode != "RGB":
+                image = image.convert("RGB")
+            image.save(filename)
+        except (OSError, ValueError) as exc:
+            status.set("Overlay not saved")
+            messagebox.showerror("Save overlay", f"Could not save {filename}:\n\n{exc}", parent=overlay_win)
+            return
+        status.set(f"Saved overlay to {filename}")
 
     save_button.config(command=save_overlay)
 
-    def worker():
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                overlay, result = CreateOverlay(scan_path, calibration=calibration, clump_mode=clump_mode)
-            overlay_win.after(0, lambda: display_overlay(overlay, result, None))
-        except Exception as exc:
-            overlay_win.after(0, lambda exc=exc: display_overlay(None, None, exc))
+    def build_overlay():
+        with contextlib.redirect_stdout(io.StringIO()):
+            return CreateOverlay(
+                scan_path, calibration=calibration, max_side=TESTER_PREVIEW_MAX_SIDE, clump_mode=clump_mode,
+            )
 
-    threading.Thread(target=worker, daemon=True).start()
+    def overlay_ready(outcome, err):
+        if err is not None:
+            display_overlay(None, None, err)
+        else:
+            display_overlay(outcome[0], outcome[1], None)
+
+    _run_in_background(overlay_win, build_overlay, overlay_ready)
 
 
 def _show_results_window(parent, rows, title="SeedSizer Results", output_csv=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
@@ -1285,17 +1654,32 @@ def _draw_start_logo(canvas):
         _draw_start_logo_fallback(canvas)
 
 
-def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def _run_single_folder_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     folder = filedialog.askdirectory(title="Select folder containing .TIFF images")
     if folder:
-        summary = Cycle(
-            folder,
-            root,
-            close_progress=False,
-            output_dir=output_dir,
-            calibration=calibration,
-            clump_mode=clump_mode,
-        )
+        try:
+            summary = Cycle(
+                folder,
+                root,
+                close_progress=True,
+                calibration=calibration,
+                clump_mode=clump_mode,
+                on_existing_output=lambda path: _ask_existing_output(root, path),
+            )
+        except Exception as exc:
+            messagebox.showerror(
+                "SeedSizer stopped",
+                f"Processing {Path(folder).name} stopped with an error:\n\n{exc}\n\n"
+                "Rows already written to the CSV were kept.",
+                parent=root,
+            )
+            return
+        if summary and not summary["rows"]:
+            messagebox.showinfo(
+                "No scans found",
+                f"No .tif or .tiff files were found in:\n{folder}",
+                parent=root,
+            )
         if summary and summary["rows"]:
             _show_results_window(
                 root,
@@ -1305,11 +1689,22 @@ def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=D
                 calibration=calibration,
                 clump_mode=clump_mode,
             )
+        if summary and summary.get("failed"):
+            _warn_failed_scans(root, summary["failed"])
 
 
-def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def _warn_failed_scans(parent, names):
+    shown = "\n".join(names[:10]) + (f"\n... and {len(names) - 10} more" if len(names) > 10 else "")
+    messagebox.showwarning(
+        "Some scans could not be processed",
+        f"{len(names)} scan(s) could not be read. Their rows have a blank count and an "
+        f"ERROR note in ProcessingNote:\n\n{shown}",
+        parent=parent,
+    )
+
+
+def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     selected_folders = []
-    output_folders = []
     queue_states = []
     is_running = False
 
@@ -1318,7 +1713,11 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     queue_win.geometry("920x520")
     queue_win.minsize(720, 420)
 
-    label = tk.Label(queue_win, text="Add folders to process in order.", font=("Segoe UI", 11))
+    label = tk.Label(
+        queue_win,
+        text="Add folders to process in order. Each CSV is saved in its scan folder's parent.",
+        font=("Segoe UI", 11),
+    )
     label.pack(anchor="w", padx=12, pady=(12, 6))
 
     list_frame = tk.Frame(queue_win)
@@ -1335,8 +1734,7 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         listbox.delete(0, tk.END)
         for index, folder in enumerate(selected_folders):
             state = queue_states[index] if index < len(queue_states) else "Pending"
-            output_folder = output_folders[index] if index < len(output_folders) else None
-            output_text = str(output_folder) if output_folder else str(_default_output_dir(folder))
+            output_text = str(_default_output_dir(folder))
             listbox.insert(tk.END, f"{state:<8} {folder}  ->  {output_text}")
             if state == "Running":
                 listbox.itemconfig(index, foreground="#005a9e")
@@ -1352,7 +1750,6 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         if folder and Path(folder) not in selected_folders:
             folder_path = Path(folder)
             selected_folders.append(folder_path)
-            output_folders.append(Path(default_output_dir) if default_output_dir else None)
             queue_states.append("Pending")
             refresh_list()
 
@@ -1361,7 +1758,6 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
             return
         for index in reversed(listbox.curselection()):
             del selected_folders[index]
-            del output_folders[index]
             del queue_states[index]
         refresh_list()
 
@@ -1369,31 +1765,7 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         if is_running:
             return
         selected_folders.clear()
-        output_folders.clear()
         queue_states.clear()
-        refresh_list()
-
-    def set_selected_output_folder():
-        if is_running:
-            return
-        selected = list(listbox.curselection())
-        if not selected:
-            return
-        folder = filedialog.askdirectory(title="Select output folder for selected queue item(s)")
-        if not folder:
-            return
-        for index in selected:
-            output_folders[index] = Path(folder)
-        refresh_list()
-
-    def reset_selected_output_folder():
-        if is_running:
-            return
-        selected = list(listbox.curselection())
-        if not selected:
-            return
-        for index in selected:
-            output_folders[index] = None
         refresh_list()
 
     status_frame = tk.Frame(queue_win)
@@ -1414,35 +1786,44 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     button_add = tk.Button(button_frame, text="Add Folder", command=add_folder)
     button_remove = tk.Button(button_frame, text="Remove Selected", command=remove_selected)
     button_clear = tk.Button(button_frame, text="Clear", command=clear_queue)
-    button_output = tk.Button(button_frame, text="Set Output", command=set_selected_output_folder)
-    button_default_output = tk.Button(button_frame, text="Default Output", command=reset_selected_output_folder)
     button_start = tk.Button(button_frame, text="Start Queue")
 
     button_add.pack(side="left")
     button_remove.pack(side="left", padx=(8, 0))
     button_clear.pack(side="left", padx=(8, 0))
-    button_output.pack(side="left", padx=(8, 0))
-    button_default_output.pack(side="left", padx=(8, 0))
     button_start.pack(side="right", padx=(0, 8))
+    button_cancel = tk.Button(button_frame, text="Cancel Queue", state=tk.DISABLED)
+    button_cancel.pack(side="right", padx=(0, 8))
+    cancel_requested = {"value": False}
+
+    def request_cancel():
+        cancel_requested["value"] = True
+        button_cancel.config(state=tk.DISABLED)
+        label_status.config(text="Cancelling after the current scan finishes...")
 
     def set_queue_controls(enabled):
         state = tk.NORMAL if enabled else tk.DISABLED
         for button in (
-            button_add, button_remove, button_clear, button_output,
-            button_default_output, button_start,
+            button_add, button_remove, button_clear, button_start,
         ):
             button.config(state=state)
 
     def start_queue():
         nonlocal is_running
-        if selected_folders:
-            is_running = True
-            set_queue_controls(False)
-            queue_win.protocol("WM_DELETE_WINDOW", lambda: None)
-            total_folders = len(selected_folders)
-            reserved_outputs = set()
-            queue_results = []
-
+        if is_running or not selected_folders:   # #26: a pending key/virtual invoke can re-enter while running
+            return
+        is_running = True
+        cancel_requested["value"] = False
+        set_queue_controls(False)
+        button_cancel.config(state=tk.NORMAL)
+        queue_win.protocol("WM_DELETE_WINDOW", request_cancel)
+        total_folders = len(selected_folders)
+        reserved_outputs = set()
+        queue_results = []
+        failed_scans = []
+        failed = None
+        failed_name = ""
+        try:
             for folder_index, folder in enumerate(list(selected_folders)):
                 queue_states[folder_index] = "Running"
                 refresh_list()
@@ -1475,39 +1856,72 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
                         label_file.config(text=str(info.get("folder_path", "")))
                     queue_win.update()
 
-                summary = Cycle(
-                    folder,
-                    progress_callback=update_progress,
-                    output_dir=output_folders[folder_index],
-                    reserved_outputs=reserved_outputs,
-                    calibration=calibration,
-                    clump_mode=clump_mode,
-                )
+                try:
+                    summary = Cycle(
+                        folder,
+                        progress_callback=update_progress,
+                        reserved_outputs=reserved_outputs,
+                        calibration=calibration,
+                        clump_mode=clump_mode,
+                        should_cancel=lambda: cancel_requested["value"],
+                        on_existing_output=lambda path: _ask_existing_output(queue_win, path),
+                    )
+                except Exception as exc:
+                    # Leave the controls usable again: an uncaught error here used to
+                    # strand the window disabled, uncloseable and holding the grab.
+                    failed = exc
+                    failed_name = folder.name
+                    queue_states[folder_index] = "Error"
+                    refresh_list()
+                    break
                 if summary:
                     queue_results.extend(summary["rows"])
+                    failed_scans.extend(f"{folder.name}/{name}" for name in summary.get("failed", []))
+                if summary and summary.get("cancelled"):
+                    queue_states[folder_index] = "Cancelled"
+                    refresh_list()
+                    break
                 queue_states[folder_index] = final_state["value"]
                 refresh_list()
+        finally:
+            is_running = False
+            button_cancel.config(state=tk.DISABLED)
+            queue_win.protocol("WM_DELETE_WINDOW", queue_win.destroy)
+            set_queue_controls(True)
 
+        if failed is not None:
+            label_status.config(text="Queue stopped by an error")
+            label_file.config(text="")
+            messagebox.showerror(
+                "SeedSizer queue stopped",
+                f"Processing {failed_name} stopped with an error:\n\n{failed}\n\n"
+                "Rows already written to its CSV were kept; later folders were not run.",
+                parent=queue_win,
+            )
+        elif cancel_requested["value"]:
+            label_status.config(text="Queue cancelled; rows written so far were kept")
+            label_file.config(text="")
+        else:
             progress_bar["value"] = progress_bar["maximum"]
             label_status.config(text="Queue complete")
             label_file.config(text="")
-            is_running = False
-            queue_win.protocol("WM_DELETE_WINDOW", queue_win.destroy)
-            set_queue_controls(True)
-            if queue_results:
-                _show_results_window(
-                    queue_win,
-                    queue_results,
-                    title="SeedSizer Queue Results",
-                    calibration=calibration,
-                    clump_mode=clump_mode,
-                )
+        if failed_scans:
+            _warn_failed_scans(queue_win, failed_scans)
+        if queue_results:
+            _show_results_window(
+                queue_win,
+                queue_results,
+                title="SeedSizer Queue Results",
+                calibration=calibration,
+                clump_mode=clump_mode,
+            )
 
     def cancel_queue():
         if not is_running:
             queue_win.destroy()
 
     button_start.config(command=start_queue)
+    button_cancel.config(command=request_cancel)
 
     queue_win.protocol("WM_DELETE_WINDOW", cancel_queue)
     queue_win.grab_set()
@@ -1793,22 +2207,36 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     brightness.trace_add("write", update_slider_labels)
     update_slider_labels()
 
+    def in_range(label, variable, low, high):
+        """Read a control and reject values outside its Spinbox range.
+
+        Spinboxes accept any typed text, so without this a typo such as 60000
+        canvas pixels allocates many gigabytes and the OS kills the app.
+        """
+        try:
+            value = float(variable.get())
+        except (tk.TclError, ValueError):
+            raise ValueError(f"{label} must be a number.") from None
+        if not np.isfinite(value) or not (low <= value <= high):
+            raise ValueError(f"{label} must be between {low:g} and {high:g} (got {value:g}).")
+        return value
+
     def selected_params():
-        n = max(1, int(seed_count.get()))
-        frac = float(clumped_pct.get()) / 100.0
-        max_cluster = max(2, int(cluster_size.get()))
+        n = int(in_range("Number of seeds", seed_count, 1, 2500))
+        frac = in_range("Clumped seeds (%)", clumped_pct, 0, 100) / 100.0
+        max_cluster = int(in_range("Max cluster size", cluster_size, 2, 40))
         csize = (2, max_cluster) if frac > 0 else (0, 0)
-        scale = max(0.05, float(seed_scale.get()))
-        gray = _synthetic_seed_gray(brightness.get())
+        scale = in_range("Seed size scale", seed_scale, 0.35, 1.8)
+        gray = _synthetic_seed_gray(in_range("Seed visibility", brightness, 0, 100))
         return (
             n,
             frac,
             csize,
-            float(banding.get()),
-            max(0, int(dust_count.get())),
+            in_range("Scanner banding", banding, 0.0, 8.0),
+            int(in_range("Dust/chaff objects", dust_count, 0, 5000)),
             scale,
             gray,
-            float(np.clip(seed_variation.get(), 0, 100)) / 100.0,
+            in_range("Seed size variation", seed_variation, 0, 100) / 100.0,
         )
 
     def canvas_dimensions():
@@ -2018,11 +2446,13 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     preview_canvas.bind("<ButtonRelease-1>", end_pan)
     preview_canvas.bind("<Configure>", canvas_resized)
 
-    def output_path():
+    def output_path(n_seeds):
+        # Takes the seed count as an argument: this runs on the worker thread,
+        # which must not read Tk variables.
         out_dir = Path(__file__).resolve().parent / "SynthScans"
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        return out_dir / f"seedsizer_test_{stamp}_{int(seed_count.get())}seeds.png"
+        return out_dir / f"seedsizer_test_{stamp}_{int(n_seeds)}seeds.png"
 
     def format_results(truth, measured=None, path=None):
         requested = int(seed_count.get())
@@ -2097,8 +2527,8 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
     def run_test(analyze):
         try:
             params = selected_params()
-            px = max(1200, int(bed_pixels.get()))
-            seed = int(random_seed.get())
+            px = int(in_range("Canvas pixels", bed_pixels, 1200, 6000))
+            seed = int(in_range("Random seed", random_seed, 0, 999999))
         except Exception as exc:
             messagebox.showerror("Invalid settings", str(exc))
             return
@@ -2110,28 +2540,35 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         last["overlay_visible"] = False
         status.set("Generating synthetic scan...")
 
+        if analyze:
+            status.set("Generating synthetic scan and running SeedSizer...")
+
         def worker():
-            try:
-                rng = np.random.default_rng(seed)
-                img, truth = synth_test.generate("seedsizer_test", rng, (px, px), params)
-                measured = None
-                saved_path = None
-                overlay = None
-                if analyze:
-                    saved_path = output_path()
-                    Image.fromarray(img).save(saved_path, dpi=(PPI, PPI))
-                    test_win.after(0, lambda: status.set("Running SeedSizer on the generated scan..."))
-                    test_win.after(0, lambda: status.set("Building detection overlay..."))
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        overlay, measured = CreateOverlay(
-                            saved_path,
-                            calibration=calibration,
-                            max_side=TESTER_PREVIEW_MAX_SIDE,
-                            clump_mode=clump_mode,
-                        )
-                test_win.after(0, lambda: done(img, truth, measured, saved_path, overlay, None))
-            except Exception as exc:
-                test_win.after(0, lambda exc=exc: done(None, None, None, None, None, exc))
+            rng = np.random.default_rng(seed)
+            img, truth = synth_test.generate("seedsizer_test", rng, (px, px), params)
+            measured = None
+            saved_path = None
+            overlay = None
+            if analyze:
+                saved_path = output_path(params[0])
+                Image.fromarray(img).save(saved_path, dpi=(PPI, PPI))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    # Synthetic scans are always drawn and tagged at PPI, so read
+                    # their DPI from the file (auto). The menu's manual DPI is for
+                    # real scans and would distort the comparison with truth.
+                    overlay, measured = CreateOverlay(
+                        saved_path,
+                        calibration=None,
+                        max_side=TESTER_PREVIEW_MAX_SIDE,
+                        clump_mode=clump_mode,
+                    )
+            return img, truth, measured, saved_path, overlay
+
+        def worker_done(outcome, err):
+            if err is not None:
+                done(None, None, None, None, None, err)
+            else:
+                done(*outcome, None)
 
         def done(img, truth, measured, saved_path, overlay, err):
             set_busy(False)
@@ -2151,7 +2588,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             overlay_button.config(state=tk.NORMAL if overlay is not None else tk.DISABLED)
             status.set("SeedSizer test complete" if measured is not None else "Preview generated")
 
-        threading.Thread(target=worker, daemon=True).start()
+        _run_in_background(test_win, worker, worker_done)
 
     def choose_and_analyze_scan():
         filename = filedialog.askopenfilename(
@@ -2177,22 +2614,22 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
         set_results(f"Analyzing {scan_path.name}. Large scans may take a moment...")
 
         def worker():
-            try:
-                with contextlib.redirect_stdout(io.StringIO()):
-                    measured, diagnostics = _analyze_scan(
-                        scan_path,
-                        calibration=calibration,
-                        include_diagnostics=True,
-                        clump_mode=clump_mode,
-                    )
-                raw_preview = _make_raw_preview_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
-                overlay = _make_overlay_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
-                test_win.after(
-                    0,
-                    lambda: done(raw_preview, overlay, measured, None),
+            with contextlib.redirect_stdout(io.StringIO()):
+                measured, diagnostics = _analyze_scan(
+                    scan_path,
+                    calibration=calibration,
+                    include_diagnostics=True,
+                    clump_mode=clump_mode,
                 )
-            except Exception as exc:
-                test_win.after(0, lambda exc=exc: done(None, None, None, exc))
+            raw_preview = _make_raw_preview_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+            overlay = _make_overlay_image(diagnostics, max_side=TESTER_PREVIEW_MAX_SIDE)
+            return raw_preview, overlay, measured
+
+        def worker_done(outcome, err):
+            if err is not None:
+                done(None, None, None, err)
+            else:
+                done(*outcome, None)
 
         def done(raw_preview, overlay, measured, err):
             set_busy(False)
@@ -2209,7 +2646,7 @@ def _run_test_seedsizer_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MOD
             overlay_button.config(state=tk.NORMAL)
             status.set(f"Preview complete — {int(measured['sscount'])} estimated seeds detected")
 
-        threading.Thread(target=worker, daemon=True).start()
+        _run_in_background(test_win, worker, worker_done)
 
     preview_button.config(command=lambda: run_test(False))
     run_button.config(command=lambda: run_test(True))
@@ -2236,8 +2673,6 @@ def _run_start_menu_gui(root):
         pass
     style.configure("Start.TButton", font=("Segoe UI", 12), padding=(16, 12))
     style.configure("Exit.TButton", font=("Segoe UI", 11), padding=(14, 10))
-    output_dir = {"path": None}
-    output_text = tk.StringVar(value="Output folder: default next to each scan folder")
     calibration_mode = tk.StringVar(value="Automatic")
     calibration_dpi = tk.DoubleVar(value=PPI)
 
@@ -2271,36 +2706,6 @@ def _run_start_menu_gui(root):
         wraplength=620,
         justify="left",
     ).grid(row=1, column=0, sticky="w", pady=(6, 16))
-
-    output_panel = tk.Frame(panel, bg="#e8efeb", highlightthickness=1, highlightbackground="#c9d6d0")
-    output_panel.grid(row=2, column=0, sticky="ew", pady=(0, 16))
-    output_panel.columnconfigure(0, weight=1)
-
-    tk.Label(
-        output_panel,
-        textvariable=output_text,
-        bg="#e8efeb",
-        fg="#2c3d37",
-        font=("Segoe UI", 9),
-        anchor="w",
-        wraplength=500,
-        justify="left",
-    ).grid(row=0, column=0, sticky="ew", padx=10, pady=9)
-
-    def choose_output_folder():
-        folder = filedialog.askdirectory(title="Select output folder for CSV files")
-        if folder:
-            output_dir["path"] = Path(folder)
-            output_text.set(f"Output folder: {output_dir['path']}")
-
-    def use_default_output_folder():
-        output_dir["path"] = None
-        output_text.set("Output folder: default next to each scan folder")
-
-    output_buttons = tk.Frame(output_panel, bg="#e8efeb")
-    output_buttons.grid(row=0, column=1, sticky="e", padx=10, pady=8)
-    ttk.Button(output_buttons, text="Choose", command=choose_output_folder).pack(side="left")
-    ttk.Button(output_buttons, text="Default", command=use_default_output_folder).pack(side="left", padx=(8, 0))
 
     calibration_panel = tk.Frame(panel, bg="#e8efeb", highlightthickness=1, highlightbackground="#c9d6d0")
     calibration_panel.grid(row=3, column=0, sticky="ew", pady=(0, 16))
@@ -2350,19 +2755,38 @@ def _run_start_menu_gui(root):
             dpi_box.grid_remove()
 
     def current_calibration():
-        mode_map = {
-            "Automatic": "auto",
-            "Manual": "manual",
-        }
-        try:
-            dpi_value = float(calibration_dpi.get())
-        except (tk.TclError, ValueError):
-            dpi_value = PPI
+        """Return the calibration settings, or None if the manual DPI is unusable.
+
+        A bad manual value must stop the run: silently substituting the 1200 DPI
+        default would mislabel every area in the CSV as a deliberate manual choice.
+        """
+        mode = {"Automatic": "auto", "Manual": "manual"}.get(calibration_mode.get(), "auto")
+        dpi_value = PPI
+        if mode == "manual":
+            try:
+                dpi_value = float(dpi_box.get())
+            except ValueError:
+                dpi_value = None
+            if dpi_value is None or not np.isfinite(dpi_value) or not (
+                MIN_PLAUSIBLE_DPI <= dpi_value <= MAX_PLAUSIBLE_DPI
+            ):
+                messagebox.showerror(
+                    "Invalid DPI",
+                    f"Manual DPI must be a number from {MIN_PLAUSIBLE_DPI} to {MAX_PLAUSIBLE_DPI}.\n"
+                    f"Got: {dpi_box.get()!r}",
+                    parent=root,
+                )
+                return None
         return {
-            "mode": mode_map.get(calibration_mode.get(), "auto"),
+            "mode": mode,
             "default_dpi": PPI,
             "manual_dpi": dpi_value,
         }
+
+    def with_calibration(launch):
+        calibration = current_calibration()
+        if calibration is not None:
+            launch(calibration)
 
     calibration_mode.trace_add("write", update_calibration_controls)
     update_calibration_controls()
@@ -2375,33 +2799,31 @@ def _run_start_menu_gui(root):
         buttons,
         text="Start Scanning",
         style="Start.TButton",
-        command=lambda: _run_single_folder_gui(
+        command=lambda: with_calibration(lambda calibration: _run_single_folder_gui(
             root,
-            output_dir["path"],
-            current_calibration(),
-            DEFAULT_CLUMP_MODE,
-        ),
+            calibration=calibration,
+            clump_mode=DEFAULT_CLUMP_MODE,
+        )),
     )
     queue_button = ttk.Button(
         buttons,
         text="Multi-Folder Queue",
         style="Start.TButton",
-        command=lambda: _run_folder_queue_gui(
+        command=lambda: with_calibration(lambda calibration: _run_folder_queue_gui(
             root,
-            output_dir["path"],
-            current_calibration(),
-            DEFAULT_CLUMP_MODE,
-        ),
+            calibration=calibration,
+            clump_mode=DEFAULT_CLUMP_MODE,
+        )),
     )
     test_button = ttk.Button(
         buttons,
         text="Test SeedSizer",
         style="Start.TButton",
-        command=lambda: _run_test_seedsizer_gui(
+        command=lambda: with_calibration(lambda calibration: _run_test_seedsizer_gui(
             root,
-            current_calibration(),
+            calibration,
             DEFAULT_CLUMP_MODE,
-        ),
+        )),
     )
     exit_button = ttk.Button(
         buttons,
@@ -2416,7 +2838,7 @@ def _run_start_menu_gui(root):
 
     tk.Label(
         panel,
-        text="Default CSV names stay <folder>_data.csv. Custom output folders add a short folder tag to avoid collisions.",
+        text="CSV files are saved as <folder>_data.csv in each scan folder's parent.",
         bg="#f4f7f5",
         fg="#6c7a75",
         font=("Segoe UI", 9),

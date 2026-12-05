@@ -6,8 +6,12 @@ Two references, because two things must both hold:
   * healthy scans  -> current Otsu count (known good); a method passes within 10%
   * degenerate scans -> hand counts (Pot_200 = 140, Pot_208 = 12)
 
-A method only passes if it clears BOTH. Writes SweepResults.csv.
-Reads images only; changes nothing.
+A method only passes if it clears BOTH. Reads the scans without modifying
+them and writes SweepResults.csv next to this script.
+
+Archived: kept for reference (see SETUP.md). It was written on Windows; set
+SWEEP_REFERENCE_DIR (the hand-picked scans) and SWEEP_POOL_DIR (the folder to
+draw random scans from) to run it elsewhere.
 """
 import os, re, sys, gc, random
 import numpy as np
@@ -21,8 +25,10 @@ Image.MAX_IMAGE_PIXELS = None
 pd.set_option("display.width", 260)
 
 PP_SQMM = (1200 / 25.4) ** 2
-DL = os.path.join(os.environ["USERPROFILE"], "Downloads", "drive-download-20260812T192909Z-1-001")
-DALL = r"D:\ALL"
+DL = os.environ.get("SWEEP_REFERENCE_DIR") or (
+    os.path.join(os.environ["USERPROFILE"], "Downloads", "drive-download-20260812T192909Z-1-001")
+    if "USERPROFILE" in os.environ else "")
+DALL = os.environ.get("SWEEP_POOL_DIR") or (r"D:\ALL" if os.name == "nt" else "")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 HAND = {"Pot_200": 140, "Pot_208": 12}          # counted by hand
@@ -65,11 +71,16 @@ def count_at(df, floor):
 
 
 def main(n_random=35):
+    missing = [name for name, d in (("SWEEP_REFERENCE_DIR", DL), ("SWEEP_POOL_DIR", DALL))
+               if not d or not os.path.isdir(d)]
+    if missing:
+        sys.exit(f"set {' and '.join(missing)} to existing folders (see the docstring).")
     files = [os.path.join(DL, f) for f in sorted(os.listdir(DL))]
     pool = [os.path.join(DALL, f) for f in os.listdir(DALL) if f.lower().endswith((".tif", ".tiff"))]
     random.Random(7).shuffle(pool)
     files += pool[:n_random]
-    print(f"{len(files)} scans: {len(files)-n_random} from Downloads, {n_random} random from D:\\ALL\n")
+    n_pool = min(n_random, len(pool))
+    print(f"{len(files)} scans: {len(files)-n_pool} reference, {n_pool} random from {DALL}\n")
 
     rows = []
     for i, path in enumerate(files, 1):
