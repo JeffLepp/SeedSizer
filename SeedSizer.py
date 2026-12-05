@@ -683,6 +683,11 @@ def _analyze_scan(filename, calibration=None, include_diagnostics=False, clump_m
         quality_notes.append("Most thresholded objects were rejected as dust/artifacts.")
     if len(df_filtered) >= 20 and reference_seed_area <= MIN_REFERENCE_SEED_AREA_MM2 * 1.05:
         quality_notes.append("Reference seed area hit the lower safety bound; inspect scan quality.")
+    if total_size >= 50 and total_size > 10 * len(df_filtered):    # correct clumpy packets in tests stay under 6x
+        # Real packets are mostly separate seeds; a count driven by a few huge objects means glare, a
+        # lifted lid, the wrong DPI or a non-black bed. Flag it; the count itself is unchanged.
+        quality_notes.insert(0, f"WARNING: implausible count: {total_size} seeds estimated from only "
+                                f"{len(df_filtered)} accepted objects. Check the overlay before using this row.")
     if calibration_info["note"]:
         quality_notes.append(f"Calibration check: {calibration_info['note']}")
     processing_note = _quality_note(quality_notes)

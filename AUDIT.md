@@ -58,6 +58,16 @@ Work happens on branch **`fix/audit-sweep`**, which will become a PR to master.
 - **#26:** `start_queue` now returns immediately if a run is already in progress.
 - Regression run `d1d2d4` vs `step1`: no differences on all 70 scans (counts, sizes, DPI).
 
+**Wrap-up (2026-12-04): done.**
+- Pot_187 hand-counted: 179 (SeedSizer 174, Claude 184). Added to the reference set as
+  `real_hand`. All 4 hand-counted scans are within 4.3%, all slightly under. Jeff judged this
+  error acceptable; Step 2 below is optional future work, not required for release.
+- **#27 (new, fixed):** nonsense counts had no warning (Pot_103/104 on coloured beds: 93,298 and
+  75,878 seeds). Rows whose count is more than 10x the accepted objects (and at least 50) now
+  start their ProcessingNote with `WARNING: implausible count`. Counts are unchanged. On the
+  reference set it flags exactly the 5 broken scans; correctly counted clumpy synthetic scans
+  stay under 6x.
+
 **Step 2 — fixes that change counts or sizes:** #1, #8 and #9, plus the three under-counted synthetic scans. **Do these with the
 user present, one at a time.** For each:
 1. `python3 regression_check.py run ~/SeedSizerRegression/ref_2026-12-04 <label>`

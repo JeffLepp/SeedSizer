@@ -148,6 +148,22 @@ class ExistingOutputCancelTests(unittest.TestCase):
         self.assertTrue(row["ProcessingNote"].startswith("ERROR"))
 
 
+class ImplausibleCountTests(unittest.TestCase):
+    def test_label_sized_object_is_flagged_and_normal_scan_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            normal = S.Run(_write_scan(Path(tmp) / "a.tif"))
+            path = Path(tmp) / "label.tif"
+            img = np.full((3000, 3000), 30, np.uint8)
+            img[500:1400, 500:2000] = 230          # one label-sized bright block
+            yy, xx = np.ogrid[:3000, :3000]
+            for i in range(4):
+                img[(yy - 2400) ** 2 + (xx - 400 - 500 * i) ** 2 <= 22 ** 2] = 200
+            tifffile.imwrite(path, img, resolution=(1200, 1200), resolutionunit="INCH")
+            flagged = S.Run(path)
+        self.assertNotIn("WARNING", normal["ProcessingNote"])
+        self.assertTrue(flagged["ProcessingNote"].startswith("WARNING"), flagged["ProcessingNote"])
+
+
 class SixteenBitTests(unittest.TestCase):
     """#10 / D4: 16-bit scans are scaled into the 0-255 units the thresholds use."""
 
