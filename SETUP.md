@@ -25,10 +25,10 @@ Check it works:
 | `sweep_test.py` | earlier threshold sweep, kept for reference |
 
 The start menu lets you choose one scan folder, build a multi-folder queue, or
-open the SeedSizer test screen. You can choose a shared CSV output
-folder, and each queued folder can also get its own output folder. Custom output
-folders add a short folder tag to CSV filenames so separate folders named `ALL`
-do not overwrite each other.
+open the SeedSizer test screen. Each scan folder writes its CSV to its parent
+folder, named `<folder>_data.csv`. For example, scanning `Athena2024/ALL` writes
+`Athena2024/ALL_data.csv`. The queue shows the output directory beside each
+input folder. CSV output locations are fixed; there is no output-folder setting.
 
 After a GUI scan finishes, SeedSizer opens a results table. Select a row and use
 `View Overlay` to inspect the diagnostic highlighting for that TIFF. The

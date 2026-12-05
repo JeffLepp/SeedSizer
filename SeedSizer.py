@@ -17,7 +17,6 @@ import numpy as np
 import tifffile
 import openpyxl
 import contextlib
-import hashlib
 import io
 import re
 import sys
@@ -844,30 +843,15 @@ def _safe_filename_part(value):
     return safe or "scan"
 
 
-def _folder_output_tag(folder_path):
-    resolved = str(Path(folder_path).resolve())
-    return hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:8]
-
-
 def _default_output_dir(folder_path):
     return Path(folder_path).parent
 
 
-def _output_csv_path(folder_path, output_dir=None, reserved_paths=None):
+def _output_csv_path(folder_path, reserved_paths=None):
+    """Save each scan folder's CSV in its parent directory."""
     folder_path = Path(folder_path)
-    if output_dir:
-        output_dir = Path(output_dir)
-    else:
-        output_dir = _default_output_dir(folder_path)
-
-    try:
-        custom_output = output_dir.resolve() != _default_output_dir(folder_path).resolve()
-    except OSError:
-        custom_output = True
-
+    output_dir = _default_output_dir(folder_path)
     stem = f"{_safe_filename_part(folder_path.name)}_data"
-    if custom_output:
-        stem = f"{stem}_{_folder_output_tag(folder_path)}"
 
     candidate = output_dir / f"{stem}.csv"
     if reserved_paths is not None:
@@ -916,7 +900,7 @@ def _create_progress_window(total_files, root=None):
 
 
 def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None,
-          output_dir=None, reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE,
+          reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE,
           should_cancel=None):
     folder_path = Path(folder)
     if not folder_path.is_dir():
@@ -926,7 +910,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         return {"folder": folder_path, "output_csv": None, "rows": []}
 
     tif_files = _find_tif_files(folder_path)
-    output_csv = _output_csv_path(folder_path, output_dir, reserved_outputs)
+    output_csv = _output_csv_path(folder_path, reserved_paths=reserved_outputs)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
     if progress_callback:
@@ -1041,17 +1025,15 @@ def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback
     return False
 
 
-def CycleQueue(folders, root=None, output_dirs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def CycleQueue(folders, root=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     folders = [Path(folder) for folder in folders if folder]
-    output_dirs = list(output_dirs or [None] * len(folders))
     reserved_outputs = set()
     total_folders = len(folders)
     queue_results = []
     for index, folder in enumerate(folders, start=1):
         print(f"Starting folder {index}/{total_folders}: {folder}", flush=True)
-        output_dir = output_dirs[index - 1] if index - 1 < len(output_dirs) else None
         summary = Cycle(folder, root, close_progress=index < total_folders,
-                        output_dir=output_dir, reserved_outputs=reserved_outputs,
+                        reserved_outputs=reserved_outputs,
                         calibration=calibration, clump_mode=clump_mode)
         if summary:
             queue_results.extend(summary["rows"])
@@ -1572,7 +1554,7 @@ def _draw_start_logo(canvas):
         _draw_start_logo_fallback(canvas)
 
 
-def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def _run_single_folder_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     folder = filedialog.askdirectory(title="Select folder containing .TIFF images")
     if folder:
         try:
@@ -1580,7 +1562,6 @@ def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=D
                 folder,
                 root,
                 close_progress=True,
-                output_dir=output_dir,
                 calibration=calibration,
                 clump_mode=clump_mode,
             )
@@ -1609,9 +1590,8 @@ def _run_single_folder_gui(root, output_dir=None, calibration=None, clump_mode=D
             )
 
 
-def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
+def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
     selected_folders = []
-    output_folders = []
     queue_states = []
     is_running = False
 
@@ -1620,7 +1600,11 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     queue_win.geometry("920x520")
     queue_win.minsize(720, 420)
 
-    label = tk.Label(queue_win, text="Add folders to process in order.", font=("Segoe UI", 11))
+    label = tk.Label(
+        queue_win,
+        text="Add folders to process in order. Each CSV is saved in its scan folder's parent.",
+        font=("Segoe UI", 11),
+    )
     label.pack(anchor="w", padx=12, pady=(12, 6))
 
     list_frame = tk.Frame(queue_win)
@@ -1637,8 +1621,7 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         listbox.delete(0, tk.END)
         for index, folder in enumerate(selected_folders):
             state = queue_states[index] if index < len(queue_states) else "Pending"
-            output_folder = output_folders[index] if index < len(output_folders) else None
-            output_text = str(output_folder) if output_folder else str(_default_output_dir(folder))
+            output_text = str(_default_output_dir(folder))
             listbox.insert(tk.END, f"{state:<8} {folder}  ->  {output_text}")
             if state == "Running":
                 listbox.itemconfig(index, foreground="#005a9e")
@@ -1654,7 +1637,6 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         if folder and Path(folder) not in selected_folders:
             folder_path = Path(folder)
             selected_folders.append(folder_path)
-            output_folders.append(Path(default_output_dir) if default_output_dir else None)
             queue_states.append("Pending")
             refresh_list()
 
@@ -1663,7 +1645,6 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
             return
         for index in reversed(listbox.curselection()):
             del selected_folders[index]
-            del output_folders[index]
             del queue_states[index]
         refresh_list()
 
@@ -1671,31 +1652,7 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
         if is_running:
             return
         selected_folders.clear()
-        output_folders.clear()
         queue_states.clear()
-        refresh_list()
-
-    def set_selected_output_folder():
-        if is_running:
-            return
-        selected = list(listbox.curselection())
-        if not selected:
-            return
-        folder = filedialog.askdirectory(title="Select output folder for selected queue item(s)")
-        if not folder:
-            return
-        for index in selected:
-            output_folders[index] = Path(folder)
-        refresh_list()
-
-    def reset_selected_output_folder():
-        if is_running:
-            return
-        selected = list(listbox.curselection())
-        if not selected:
-            return
-        for index in selected:
-            output_folders[index] = None
         refresh_list()
 
     status_frame = tk.Frame(queue_win)
@@ -1716,15 +1673,11 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     button_add = tk.Button(button_frame, text="Add Folder", command=add_folder)
     button_remove = tk.Button(button_frame, text="Remove Selected", command=remove_selected)
     button_clear = tk.Button(button_frame, text="Clear", command=clear_queue)
-    button_output = tk.Button(button_frame, text="Set Output", command=set_selected_output_folder)
-    button_default_output = tk.Button(button_frame, text="Default Output", command=reset_selected_output_folder)
     button_start = tk.Button(button_frame, text="Start Queue")
 
     button_add.pack(side="left")
     button_remove.pack(side="left", padx=(8, 0))
     button_clear.pack(side="left", padx=(8, 0))
-    button_output.pack(side="left", padx=(8, 0))
-    button_default_output.pack(side="left", padx=(8, 0))
     button_start.pack(side="right", padx=(0, 8))
     button_cancel = tk.Button(button_frame, text="Cancel Queue", state=tk.DISABLED)
     button_cancel.pack(side="right", padx=(0, 8))
@@ -1738,8 +1691,7 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
     def set_queue_controls(enabled):
         state = tk.NORMAL if enabled else tk.DISABLED
         for button in (
-            button_add, button_remove, button_clear, button_output,
-            button_default_output, button_start,
+            button_add, button_remove, button_clear, button_start,
         ):
             button.config(state=state)
 
@@ -1794,7 +1746,6 @@ def _run_folder_queue_gui(root, default_output_dir=None, calibration=None, clump
                     summary = Cycle(
                         folder,
                         progress_callback=update_progress,
-                        output_dir=output_folders[folder_index],
                         reserved_outputs=reserved_outputs,
                         calibration=calibration,
                         clump_mode=clump_mode,
@@ -2604,8 +2555,6 @@ def _run_start_menu_gui(root):
         pass
     style.configure("Start.TButton", font=("Segoe UI", 12), padding=(16, 12))
     style.configure("Exit.TButton", font=("Segoe UI", 11), padding=(14, 10))
-    output_dir = {"path": None}
-    output_text = tk.StringVar(value="Output folder: default next to each scan folder")
     calibration_mode = tk.StringVar(value="Automatic")
     calibration_dpi = tk.DoubleVar(value=PPI)
 
@@ -2639,36 +2588,6 @@ def _run_start_menu_gui(root):
         wraplength=620,
         justify="left",
     ).grid(row=1, column=0, sticky="w", pady=(6, 16))
-
-    output_panel = tk.Frame(panel, bg="#e8efeb", highlightthickness=1, highlightbackground="#c9d6d0")
-    output_panel.grid(row=2, column=0, sticky="ew", pady=(0, 16))
-    output_panel.columnconfigure(0, weight=1)
-
-    tk.Label(
-        output_panel,
-        textvariable=output_text,
-        bg="#e8efeb",
-        fg="#2c3d37",
-        font=("Segoe UI", 9),
-        anchor="w",
-        wraplength=500,
-        justify="left",
-    ).grid(row=0, column=0, sticky="ew", padx=10, pady=9)
-
-    def choose_output_folder():
-        folder = filedialog.askdirectory(title="Select output folder for CSV files")
-        if folder:
-            output_dir["path"] = Path(folder)
-            output_text.set(f"Output folder: {output_dir['path']}")
-
-    def use_default_output_folder():
-        output_dir["path"] = None
-        output_text.set("Output folder: default next to each scan folder")
-
-    output_buttons = tk.Frame(output_panel, bg="#e8efeb")
-    output_buttons.grid(row=0, column=1, sticky="e", padx=10, pady=8)
-    ttk.Button(output_buttons, text="Choose", command=choose_output_folder).pack(side="left")
-    ttk.Button(output_buttons, text="Default", command=use_default_output_folder).pack(side="left", padx=(8, 0))
 
     calibration_panel = tk.Frame(panel, bg="#e8efeb", highlightthickness=1, highlightbackground="#c9d6d0")
     calibration_panel.grid(row=3, column=0, sticky="ew", pady=(0, 16))
@@ -2764,9 +2683,8 @@ def _run_start_menu_gui(root):
         style="Start.TButton",
         command=lambda: with_calibration(lambda calibration: _run_single_folder_gui(
             root,
-            output_dir["path"],
-            calibration,
-            DEFAULT_CLUMP_MODE,
+            calibration=calibration,
+            clump_mode=DEFAULT_CLUMP_MODE,
         )),
     )
     queue_button = ttk.Button(
@@ -2775,9 +2693,8 @@ def _run_start_menu_gui(root):
         style="Start.TButton",
         command=lambda: with_calibration(lambda calibration: _run_folder_queue_gui(
             root,
-            output_dir["path"],
-            calibration,
-            DEFAULT_CLUMP_MODE,
+            calibration=calibration,
+            clump_mode=DEFAULT_CLUMP_MODE,
         )),
     )
     test_button = ttk.Button(
@@ -2803,7 +2720,7 @@ def _run_start_menu_gui(root):
 
     tk.Label(
         panel,
-        text="Default CSV names stay <folder>_data.csv. Custom output folders add a short folder tag to avoid collisions.",
+        text="CSV files are saved as <folder>_data.csv in each scan folder's parent.",
         bg="#f4f7f5",
         fg="#6c7a75",
         font=("Segoe UI", 9),

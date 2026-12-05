@@ -51,7 +51,7 @@ class ResultColumnsTests(unittest.TestCase):
             folder.mkdir()
             _write_scan(folder / "a_blank.tif", blank=True)
             _write_scan(folder / "b_seeds.tif")
-            summary = S.Cycle(folder, progress_callback=lambda *a, **k: None, output_dir=tmp)
+            summary = S.Cycle(folder, progress_callback=lambda *a, **k: None)
             df = pd.read_csv(summary["output_csv"])
         self.assertEqual(len(df), 2)
         self.assertEqual(list(df["CalibrationMode"]), ["auto", "auto"])
@@ -71,7 +71,7 @@ class CycleTests(unittest.TestCase):
                 if event == "file_done":
                     done.append(info["file_name"])
 
-            summary = S.Cycle(folder, progress_callback=progress, output_dir=tmp,
+            summary = S.Cycle(folder, progress_callback=progress,
                               should_cancel=lambda: len(done) >= 1)
             df = pd.read_csv(summary["output_csv"])
         self.assertTrue(summary.get("cancelled"))
@@ -85,7 +85,7 @@ class CycleTests(unittest.TestCase):
             _write_scan(folder / "a.tif")
             with mock.patch.object(S, "Run", side_effect=OSError("truncated TIFF")):
                 with self.assertRaises(OSError):
-                    S.Cycle(folder, progress_callback=lambda *a, **k: None, output_dir=tmp)
+                    S.Cycle(folder, progress_callback=lambda *a, **k: None)
 
 
 class GrayscaleTests(unittest.TestCase):

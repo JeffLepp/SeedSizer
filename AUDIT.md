@@ -106,6 +106,12 @@ copies.
   along with `clump_mode`.
 
 ### 3. [ ] Re-running a folder appends duplicate rows to the old CSV — Confirmed
+- **Routing update (2026-12-04):** Output-folder controls and overrides were
+  removed at the user's request. Single-folder, GUI queue, and command-line
+  runs now always target the scan folder's parent as `<folder>_data.csv`.
+  Existing untagged parent-folder CSVs can therefore be reused by the current
+  append writer. Overwrite/new-file policy remains decision D1 for the audit
+  owner; this routing change does not modify it or move existing results.
 - **Where:** `SeedSizer.py` `_output_csv_path` (~L815-840), `Cycle` (~L935)
 - **Problem:** The output name is fixed (`<folder>_data.csv`), and
   `reserved_paths` only prevents clashes within one queue run. A second run
@@ -179,6 +185,28 @@ copies.
   - Progress windows are never destroyed (`close_progress=False`) and pile up.
 - **Fix:** Grab the progress window and disable the start button while running.
   Handle close as a cancel (see #17), and destroy the window at the end.
+
+---
+
+## Additional queue finding (2026-12-04)
+
+### 26. [ ] Pending button events can re-enter Start Queue — Confirmed mechanism
+- **Where:** `SeedSizer.py` `_run_folder_queue_gui.start_queue` and its progress
+  callback; installed Tk `button.tcl` `ButtonInvoke` / `ButtonInvokeEnd`.
+- **Problem:** `start_queue` sets `is_running` but does not reject entry while
+  already running. `queue_win.update()` services pending GUI events. Tk's delayed
+  keyboard/virtual-button invocation restores the previous button state before
+  invoking it, so disabling Start alone does not reject an already-pending event.
+- **Verification:** A memory-only simulation using the queue code and installed
+  Tcl invocation procedures, with scans and CSV writes replaced by in-memory
+  objects, entered the queue three times and appended three complete passes to
+  one initially absent output with one header. No real scans or CSVs were used.
+- **Scope:** This requires pending keyboard/virtual invocations; ordinary mouse
+  clicks check the disabled state. It was not established as the cause of the
+  reported mouse-started run. The latest tagged outputs inspected had no repeats.
+- **Fix for the audit owner:** Reject duplicate entry inside `start_queue`
+  independently of the button state, and keep the running guard until the active
+  invocation has finished. This finding is recorded for follow-up, not fixed here.
 
 ---
 
