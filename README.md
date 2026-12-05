@@ -13,6 +13,10 @@ This program was designed to analyze .tif flatbed scans of seeds behind a black 
 
 ## How to run
 
+On the configured Linux workstation, run `./launch.sh` from this folder.
+It uses `/usr/bin/python3`, where the dependencies are already installed,
+and avoids the older `python` command and the incomplete `.venv`.
+
 1: Install dependencies with command in console:
 
     'python3 -m pip install -r requirements.txt'
