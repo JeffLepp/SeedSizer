@@ -47,18 +47,18 @@ Work happens on branch **`fix/audit-sweep`**, which will become a PR to master.
   Only note wording and previously blank empty-scan columns changed.
 - Tests: `python3 -m unittest discover -s tests` (19 tests).
 
-**Decisions needed before the remaining work** (owner: Jeff and the researchers):
-- **D1 (#3):** When a folder is re-run, should the app overwrite the CSV, write a new
-  timestamped file, or ask?
-- **D2 (#6):** When a scan fails, what should its row show? Recommended: a blank `sscount`
-  plus an error note, not `0`, so it can't be mistaken for an empty packet. Should the run
-  then continue with the next file?
-- **D3 (#2):** Does anything downstream (Excel templates, R scripts) read the CSV by
-  column position?
-- **D4 (#10):** Do the researchers ever scan in 16-bit? The 16-bit edge case counted
-  correctly with Otsu.
+**Decisions (answered 2026-12-04) and the fixes they unlocked: done.**
+- **D1 (#3):** re-running a folder shows an Overwrite / Save as New File prompt with a 60 s
+  countdown; no answer or closing it writes `<folder>_data_<YYYYMMDD-HHMMSS>.csv`. Scripts
+  calling `Cycle()` without a callback always get the new file. Never appends.
+- **D2 (#6):** a failed scan gets a row with blank counts and an `ERROR:` ProcessingNote, and
+  the run continues; a warning lists the failed scans at the end. CSV write errors still stop.
+- **D3 (#2):** nothing downstream reads the CSV by column position; nothing more to do.
+- **D4 (#10):** 16-bit scans are scaled to 0–255 before thresholding.
+- **#26:** `start_queue` now returns immediately if a run is already in progress.
+- Regression run `d1d2d4` vs `step1`: no differences on all 70 scans (counts, sizes, DPI).
 
-**Step 2 — fixes that change counts or sizes:** #1, #8, #9 and #10. **Do these with the
+**Step 2 — fixes that change counts or sizes:** #1, #8 and #9, plus the three under-counted synthetic scans. **Do these with the
 user present, one at a time.** For each:
 1. `python3 regression_check.py run ~/SeedSizerRegression/ref_2026-12-04 <label>`
 2. `python3 regression_check.py compare ~/SeedSizerRegression/ref_2026-12-04 baseline <label>`
@@ -105,7 +105,7 @@ copies.
   `_analyze_scan` already has `threshold_info`, so pass it into `_empty_result`
   along with `clump_mode`.
 
-### 3. [ ] Re-running a folder appends duplicate rows to the old CSV — Confirmed
+### 3. [x] Re-running a folder appends duplicate rows to the old CSV — Confirmed
 - **Routing update (2026-12-04):** Output-folder controls and overrides were
   removed at the user's request. Single-folder, GUI queue, and command-line
   runs now always target the scan folder's parent as `<folder>_data.csv`.
@@ -152,7 +152,7 @@ copies.
 
 ## P2 — Crashes and lockups
 
-### 6. [~] One bad TIF stops the whole batch; the queue window locks — Confirmed
+### 6. [x] One bad TIF stops the whole batch; the queue window locks — Confirmed
 - **Partly fixed in:** `a15f051`. The lockup is fixed: the queue window always restores its controls, close
   handler and grab, marks the folder "Error" and shows the message, and the single-folder run reports
   errors too. **Still open (needs decision D2):** skip the bad file and continue, writing an error row.
@@ -190,7 +190,7 @@ copies.
 
 ## Additional queue finding (2026-12-04)
 
-### 26. [ ] Pending button events can re-enter Start Queue — Confirmed mechanism
+### 26. [x] Pending button events can re-enter Start Queue — Confirmed mechanism
 - **Where:** `SeedSizer.py` `_run_folder_queue_gui.start_queue` and its progress
   callback; installed Tk `button.tcl` `ButtonInvoke` / `ButtonInvokeEnd`.
 - **Problem:** `start_queue` sets `is_running` but does not reject entry while
@@ -233,7 +233,7 @@ copies.
   (or crop the result back). Re-run `synth_test.py batch` before and after to
   measure the change.
 
-### 10. [ ] Thresholds assume 8-bit images — Plausible
+### 10. [x] Thresholds assume 8-bit images — Plausible
 - **Where:** `SeedSizer.py` constants (~L68-71), `_threshold_decision` (~L127-213),
   `_as_grayscale_float` (~L102)
 - **Problem:** `FALLBACK_THRESHOLD=50`, `LOW_CONTRAST_GRAY` and

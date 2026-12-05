@@ -78,14 +78,64 @@ class CycleTests(unittest.TestCase):
         self.assertEqual(len(summary["rows"]), 1)
         self.assertEqual(len(df), 1)
 
-    def test_error_propagates_so_callers_can_report_it(self):
+    def test_bad_scan_gets_error_row_and_folder_continues(self):
+        """#6 / D2: blank count plus an ERROR note, then the next file runs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "scans"
+            folder.mkdir()
+            _write_scan(folder / "b_good.tif")
+            (folder / "a_corrupt.tif").write_bytes(b"not a tiff")
+            summary = S.Cycle(folder, progress_callback=lambda *a, **k: None)
+            df = pd.read_csv(summary["output_csv"])
+        self.assertEqual(summary["failed"], ["a_corrupt.tif"])
+        self.assertEqual(len(df), 2)
+        self.assertTrue(pd.isna(df["sscount"].iloc[0]))
+        self.assertTrue(df["ProcessingNote"].iloc[0].startswith("ERROR"))
+        self.assertGreater(df["sscount"].iloc[1], 0)
+
+    def test_csv_write_errors_still_stop_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "scans"
             folder.mkdir()
             _write_scan(folder / "a.tif")
-            with mock.patch.object(S, "Run", side_effect=OSError("truncated TIFF")):
-                with self.assertRaises(OSError):
+            with mock.patch.object(pd.DataFrame, "to_csv", side_effect=PermissionError("locked")):
+                with self.assertRaises(PermissionError):
                     S.Cycle(folder, progress_callback=lambda *a, **k: None)
+
+
+class ExistingOutputTests(unittest.TestCase):
+    """#3 / D1: a re-run never appends to the earlier CSV."""
+
+    def _rerun(self, choice):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "scans"
+        folder.mkdir()
+        _write_scan(folder / "a.tif")
+        first = S.Cycle(folder, progress_callback=lambda *a, **k: None)["output_csv"]
+        ask = None if choice is None else (lambda path: choice)
+        second = S.Cycle(folder, progress_callback=lambda *a, **k: None, on_existing_output=ask)["output_csv"]
+        return first, second
+
+    def test_default_writes_new_timestamped_file(self):
+        first, second = self._rerun(None)
+        self.assertNotEqual(first, second)
+        self.assertTrue(second.name.startswith("scans_data_"))
+        self.assertEqual(len(pd.read_csv(first)), 1)
+        self.assertEqual(len(pd.read_csv(second)), 1)
+
+    def test_overwrite_replaces_old_rows(self):
+        first, second = self._rerun("overwrite")
+        self.assertEqual(first, second)
+        self.assertEqual(len(pd.read_csv(second)), 1)
+
+
+class SixteenBitTests(unittest.TestCase):
+    """#10 / D4: 16-bit scans are scaled into the 0-255 units the thresholds use."""
+
+    def test_uint16_matches_uint8(self):
+        gray = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        np.testing.assert_allclose(S._as_grayscale_float(gray.astype(np.uint16) * 257), gray, atol=1e-3)
 
 
 class GrayscaleTests(unittest.TestCase):

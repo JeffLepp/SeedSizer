@@ -100,6 +100,8 @@ OVERLAY_COLORS = {
 
 
 def _as_grayscale_float(raw_image):
+    if raw_image.dtype == np.uint16:    # thresholds below are in 0-255 units
+        raw_image = raw_image.astype(np.float32) * np.float32(255.0 / 65535.0)
     if raw_image.ndim == 2:
         return raw_image.astype(np.float32)
 
@@ -430,6 +432,17 @@ def _empty_result(path, processing_note, raw_object_count, rejected_object_count
         **_threshold_columns(threshold_info, clump_mode),
         **_calibration_columns(calibration_info),
     }
+
+
+def _error_result(path, exc, calibration=None, clump_mode=None):
+    """Row for a scan that could not be processed. Counts are blank, not 0, so a
+    failed scan can't be mistaken for an empty packet."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        row = _empty_result(path, "", 0, calibration_info=_calibration_from_settings(path, calibration),
+                            clump_mode=clump_mode)
+    row.update(sscount="", RawObjectCount="", AcceptedObjectCount="", RejectedObjectCount="",
+               ProcessingNote=f"ERROR: scan could not be processed ({type(exc).__name__}: {exc}). Count left blank.")
+    return row
 
 
 def _degenerate_prefix(threshold_info):
@@ -863,6 +876,75 @@ def _output_csv_path(folder_path, reserved_paths=None):
     return candidate
 
 
+def _resolve_existing_output(output_csv, on_existing_output=None, reserved_paths=None):
+    """on_existing_output(path) returns "overwrite" or "new"; without one
+    (scripts, tests) a new timestamped file is written."""
+    if not output_csv.exists():
+        return output_csv
+    if on_existing_output and on_existing_output(output_csv) == "overwrite":
+        output_csv.unlink()
+        return output_csv
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    new_csv, index = output_csv.with_name(f"{output_csv.stem}_{stamp}.csv"), 2
+    while new_csv.exists():
+        new_csv, index = output_csv.with_name(f"{output_csv.stem}_{stamp}_{index}.csv"), index + 1
+    if reserved_paths is not None:
+        reserved_paths.add(new_csv.resolve())
+    print(f"{output_csv.name} already exists; writing {new_csv.name}", flush=True)
+    return new_csv
+
+
+def _ask_existing_output(parent, csv_path, timeout_s=60):
+    """Overwrite / new-file prompt with a visible countdown. No answer (the
+    operator may be away) or closing it means a new file, so nothing is lost."""
+    choice = {"value": "new"}
+    dialog = tk.Toplevel(parent)
+    dialog.title("Results file already exists")
+    dialog.resizable(False, False)
+    dialog.transient(parent.winfo_toplevel())
+    body = ttk.Frame(dialog, padding=18)
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text="This folder has been processed before", font=("Segoe UI", 12, "bold")).pack(anchor="w")
+    ttk.Label(body, text=f"{csv_path.name} already exists in\n{csv_path.parent}", wraplength=440,
+              justify="left").pack(anchor="w", pady=(6, 10))
+    ttk.Label(body, text="Overwrite it, or save this run to a new file?").pack(anchor="w")
+    countdown = ttk.Label(body)
+    countdown.pack(anchor="w", pady=(12, 4))
+    bar = ttk.Progressbar(body, length=440, maximum=timeout_s)
+    bar.pack(fill="x")
+    buttons = ttk.Frame(body)
+    buttons.pack(fill="x", pady=(14, 0))
+
+    def pick(value):
+        choice["value"] = value
+        dialog.destroy()
+
+    new_button = ttk.Button(buttons, text="Save as New File", command=lambda: pick("new"))
+    new_button.pack(side="right")
+    ttk.Button(buttons, text="Overwrite", command=lambda: pick("overwrite")).pack(side="right", padx=(0, 8))
+    dialog.protocol("WM_DELETE_WINDOW", lambda: pick("new"))
+    dialog.bind("<Escape>", lambda _e: pick("new"))
+    deadline = time.monotonic() + timeout_s
+
+    def tick():
+        if not dialog.winfo_exists():
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pick("new")
+            return
+        secs = int(np.ceil(remaining))
+        countdown.config(text=f"Saving to a new timestamped file in {secs // 60}:{secs % 60:02d}")
+        bar["value"] = remaining
+        dialog.after(200, tick)
+
+    tick()
+    new_button.focus_set()
+    dialog.grab_set()
+    dialog.wait_window()
+    return choice["value"]
+
+
 def _create_progress_window(total_files, root=None):
     try:
         if root is None:
@@ -901,7 +983,7 @@ def _create_progress_window(total_files, root=None):
 
 def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None,
           reserved_outputs=None, calibration=None, clump_mode=DEFAULT_CLUMP_MODE,
-          should_cancel=None):
+          should_cancel=None, on_existing_output=None):
     folder_path = Path(folder)
     if not folder_path.is_dir():
         print(f"Selected folder does not exist: {folder_path}")
@@ -912,6 +994,8 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
     tif_files = _find_tif_files(folder_path)
     output_csv = _output_csv_path(folder_path, reserved_paths=reserved_outputs)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
+    if tif_files:
+        output_csv = _resolve_existing_output(output_csv, on_existing_output, reserved_outputs)
 
     if progress_callback:
         progress_callback(
@@ -959,7 +1043,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
     if cancelled:
         if progress and close_progress:
             progress[0].destroy()
-        return {"folder": folder_path, "output_csv": output_csv, "rows": result, "cancelled": True}
+        return {"folder": folder_path, "output_csv": output_csv, "rows": result, "failed": [r["path"].name for r in result if r["failed"]], "cancelled": True}
 
     if progress_callback:
         progress_callback(
@@ -978,7 +1062,7 @@ def Cycle(folder="Data", root=None, close_progress=False, progress_callback=None
         if close_progress:
             progress_win.destroy()
 
-    return {"folder": folder_path, "output_csv": output_csv, "rows": result}
+    return {"folder": folder_path, "output_csv": output_csv, "rows": result, "failed": [r["path"].name for r in result if r["failed"]]}
 
 
 def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback,
@@ -1004,8 +1088,14 @@ def _cycle_files(tif_files, folder_path, output_csv, progress, progress_callback
             progress_bar["value"] = i
             progress_win.update()
 
-        stats = Run(tif_file, calibration=calibration, clump_mode=clump_mode)
-        result.append({"path": tif_file, "stats": stats, "output_csv": output_csv})
+        try:
+            stats = Run(tif_file, calibration=calibration, clump_mode=clump_mode)
+            failed = False
+        except Exception as exc:        # one bad scan gets an error row; the folder carries on
+            print(f"ERROR processing {tif_file.name}: {type(exc).__name__}: {exc}", flush=True)
+            stats = _error_result(tif_file, exc, calibration, clump_mode)
+            failed = True
+        result.append({"path": tif_file, "stats": stats, "output_csv": output_csv, "failed": failed})
 
         df_row = pd.DataFrame([stats]) 
         file_exists = output_csv.exists()
@@ -1564,6 +1654,7 @@ def _run_single_folder_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE
                 close_progress=True,
                 calibration=calibration,
                 clump_mode=clump_mode,
+                on_existing_output=lambda path: _ask_existing_output(root, path),
             )
         except Exception as exc:
             messagebox.showerror(
@@ -1588,6 +1679,18 @@ def _run_single_folder_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE
                 calibration=calibration,
                 clump_mode=clump_mode,
             )
+        if summary and summary.get("failed"):
+            _warn_failed_scans(root, summary["failed"])
+
+
+def _warn_failed_scans(parent, names):
+    shown = "\n".join(names[:10]) + (f"\n... and {len(names) - 10} more" if len(names) > 10 else "")
+    messagebox.showwarning(
+        "Some scans could not be processed",
+        f"{len(names)} scan(s) could not be read. Their rows have a blank count and an "
+        f"ERROR note in ProcessingNote:\n\n{shown}",
+        parent=parent,
+    )
 
 
 def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE):
@@ -1697,7 +1800,7 @@ def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE)
 
     def start_queue():
         nonlocal is_running
-        if not selected_folders:
+        if is_running or not selected_folders:   # #26: a pending key/virtual invoke can re-enter while running
             return
         is_running = True
         cancel_requested["value"] = False
@@ -1707,6 +1810,7 @@ def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE)
         total_folders = len(selected_folders)
         reserved_outputs = set()
         queue_results = []
+        failed_scans = []
         failed = None
         failed_name = ""
         try:
@@ -1750,6 +1854,7 @@ def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE)
                         calibration=calibration,
                         clump_mode=clump_mode,
                         should_cancel=lambda: cancel_requested["value"],
+                        on_existing_output=lambda path: _ask_existing_output(queue_win, path),
                     )
                 except Exception as exc:
                     # Leave the controls usable again: an uncaught error here used to
@@ -1761,6 +1866,7 @@ def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE)
                     break
                 if summary:
                     queue_results.extend(summary["rows"])
+                    failed_scans.extend(f"{folder.name}/{name}" for name in summary.get("failed", []))
                 if summary and summary.get("cancelled"):
                     queue_states[folder_index] = "Cancelled"
                     refresh_list()
@@ -1789,6 +1895,8 @@ def _run_folder_queue_gui(root, calibration=None, clump_mode=DEFAULT_CLUMP_MODE)
             progress_bar["value"] = progress_bar["maximum"]
             label_status.config(text="Queue complete")
             label_file.config(text="")
+        if failed_scans:
+            _warn_failed_scans(queue_win, failed_scans)
         if queue_results:
             _show_results_window(
                 queue_win,
